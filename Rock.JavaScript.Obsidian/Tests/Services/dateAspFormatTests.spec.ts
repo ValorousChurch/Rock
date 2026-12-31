@@ -328,46 +328,50 @@ describe("formatAspDate Suite", () => {
      * Time Zone: K
      */
     it("TimeZone produces local time zone with 'K'", () => {
-        const offset = new Date().getTimezoneOffset();
+        const localTimestamp = "2009-06-15T13:45:30.6170000";
+        const offset = new Date(localTimestamp).getTimezoneOffset();
         const offsetHour = Math.floor(offset / 60);
         const offsetMinute = offset % 60;
         const expected = `${offset > 0 ? "-" : "+"}${offsetHour < 10 ? "0" : ""}${offsetHour}:${offsetMinute < 10 ? "0" : ""}${offsetMinute}`;
 
-        assert.strictEqual(RockDateTime.parseISO("2009-06-15T13:45:30.6170000")?.toASPString("%K"), expected);
+        assert.strictEqual(RockDateTime.parseISO(localTimestamp)?.toASPString("%K"), expected);
     });
 
     /*
      * Time Zone: z
      */
     it("TimeZone produces local time zone with 'z'", () => {
-        const offset = new Date().getTimezoneOffset();
+        const localTimestamp = "2009-06-15T13:45:30.6170000";
+        const offset = new Date(localTimestamp).getTimezoneOffset();
         const offsetHour = Math.floor(offset / 60);
         const expected = `${offset > 0 ? "-" : "+"}${offsetHour}`;
 
-        assert.strictEqual(RockDateTime.parseISO("2009-06-15T13:45:30.6170000")?.toASPString("%z"), expected);
+        assert.strictEqual(RockDateTime.parseISO(localTimestamp)?.toASPString("%z"), expected);
     });
 
     /*
      * Time Zone: zz
      */
     it("TimeZone produces local time zone with 'zz'", () => {
-        const offset = new Date().getTimezoneOffset();
+        const localTimestamp = "2009-06-15T13:45:30.6170000";
+        const offset = new Date(localTimestamp).getTimezoneOffset();
         const offsetHour = Math.floor(offset / 60);
         const expected = `${offset > 0 ? "-" : "+"}${offsetHour < 10 ? "0" : ""}${offsetHour}`;
 
-        assert.strictEqual(RockDateTime.parseISO("2009-06-15T13:45:30.6170000")?.toASPString("zz"), expected);
+        assert.strictEqual(RockDateTime.parseISO(localTimestamp)?.toASPString("zz"), expected);
     });
 
     /*
      * Time Zone: zzz
      */
     it("TimeZone produces local time zone with 'zzz'", () => {
-        const offset = new Date().getTimezoneOffset();
+        const localTimestamp = "2009-06-15T13:45:30.6170000";
+        const offset = new Date(localTimestamp).getTimezoneOffset();
         const offsetHour = Math.floor(offset / 60);
         const offsetMinute = offset % 60;
         const expected = `${offset > 0 ? "-" : "+"}${offsetHour < 10 ? "0" : ""}${offsetHour}:${offsetMinute < 10 ? "0" : ""}${offsetMinute}`;
 
-        assert.strictEqual(RockDateTime.parseISO("2009-06-15T13:45:30.6170000")?.toASPString("zzz"), expected);
+        assert.strictEqual(RockDateTime.parseISO(localTimestamp)?.toASPString("zzz"), expected);
     });
 
     /*

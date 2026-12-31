@@ -459,7 +459,15 @@ namespace RockWeb.Blocks.Groups
             if ( Request["PersonGuid"] != null )
             {
                 Guid.TryParse( Request["PersonGuid"].ToString(), out _targetPersonGuid );
-                _urlParms.Add( "PersonGuid", _targetPersonGuid.ToString() );
+
+                if ( IsTargetPersonAllowed( _targetPersonGuid ) )
+                {
+                    _urlParms.Add( "PersonGuid", _targetPersonGuid.ToString() );
+                }
+                else
+                {
+                    _targetPersonGuid = Guid.Empty;
+                }
             }
 
             if ( !Page.IsPostBack )
@@ -892,10 +900,11 @@ namespace RockWeb.Blocks.Groups
             Location targetPersonLocation = null;
 
             targetPerson = new PersonService( new RockContext() ).Queryable().Where( p => p.Guid == targetPersonGuid ).FirstOrDefault();
-            targetPersonLocation = targetPerson.GetHomeLocation();
 
             if ( targetPerson != null )
             {
+                targetPersonLocation = targetPerson.GetHomeLocation();
+
                 /*
                     10/18/2026 - MSE
 
@@ -926,6 +935,39 @@ namespace RockWeb.Blocks.Groups
                     lTitle.Text += string.Format( "<p>The person does not have an address on file.</p>" );
                 }
             }
+            else
+            {
+                ShowView();
+            }
+        }
+
+        /// <summary>
+        /// Determines whether the current viewer may see the group finder view for the person in the PersonGuid parameter.
+        /// </summary>
+        /// <param name="targetPersonGuid">The Guid of the person from the PersonGuid parameter.</param>
+        /// <returns><c>true</c> if the viewer is that person or has Edit access to the block; otherwise <c>false</c>.</returns>
+        private bool IsTargetPersonAllowed( Guid targetPersonGuid )
+        {
+            /*
+                11/12/26 - JMH
+
+                The person view shows the target's full name and home address, so a Guid alone
+                must not unlock it. A person token link signs the recipient in, which sets CurrentPerson.
+
+                Reason: Keep a person's name and home address private to them and to block editors.
+            */
+            if ( targetPersonGuid == Guid.Empty )
+            {
+                return false;
+            }
+
+            var isViewerTheTargetPerson = CurrentPerson != null && CurrentPerson.Guid == targetPersonGuid;
+            if ( isViewerTheTargetPerson )
+            {
+                return true;
+            }
+
+            return IsUserAuthorized( Authorization.EDIT );
         }
 
         /// <summary>
@@ -1216,6 +1258,42 @@ namespace RockWeb.Blocks.Groups
                 wrapper.Label = name;
                 wrapper.Controls.Add( control );
                 phFilterControls.Controls.Add( wrapper );
+            }
+        }
+
+        /// <summary>
+        /// Loads the attributes of the groups and removes the ones the current person is not authorized to view.
+        /// </summary>
+        /// <param name="groups">The groups.</param>
+        /// <param name="rockContext">The rock context.</param>
+        private void RemoveUnauthorizedAttributes( List<Group> groups, RockContext rockContext )
+        {
+            /*
+                11/30/2026 - MSE
+
+                The map info window, Lava output and grid attribute columns all read
+                attribute values from these group instances, so any attribute the person
+                may not view is removed first. The attributes are loaded before this runs
+                so a later lazy load cannot bring them back.
+
+                Only rules on the attribute itself are checked. IsAuthorized would
+                fall through to the entity type's defaults (for example Group View
+                is denied to All Users), which would hide every attribute.
+
+                Reason: Attribute view security must apply to the Lava output.
+            */
+            groups.LoadAttributes( rockContext );
+
+            foreach ( var group in groups )
+            {
+                foreach ( var attribute in group.Attributes.Values.ToList() )
+                {
+                    if ( !( Authorization.AuthorizedForEntity( attribute, Authorization.VIEW, CurrentPerson ) ?? true ) )
+                    {
+                        group.Attributes.Remove( attribute.Key );
+                        group.AttributeValues.Remove( attribute.Key );
+                    }
+                }
             }
         }
 
@@ -1536,6 +1614,8 @@ namespace RockWeb.Blocks.Groups
                     groups = groups.Take( pageSize.Value ).ToList();
                 }
 
+                RemoveUnauthorizedAttributes( groups, rockContext );
+
                 // If a map is to be shown
                 if ( showMap && groups.Any() )
                 {
@@ -1635,6 +1715,8 @@ namespace RockWeb.Blocks.Groups
             }
             else
             {
+                RemoveUnauthorizedAttributes( groups, rockContext );
+
                 pnlMap.Visible = false;
             }
 
@@ -1646,6 +1728,9 @@ namespace RockWeb.Blocks.Groups
                 var mergeFields = Rock.Lava.LavaHelper.GetCommonMergeFields( this.RockPage, CurrentPerson );
                 if ( fences != null )
                 {
+                    // The fence groups go to the Lava output too, so prune them the same way.
+                    RemoveUnauthorizedAttributes( fences.Select( f => f.Group ).Distinct().ToList(), rockContext );
+
                     mergeFields.Add( "Fences", fences.Select( f => f.Group ).ToList() );
                 }
                 else

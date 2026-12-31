@@ -92,7 +92,9 @@ namespace RockWeb
                 if ( !string.IsNullOrWhiteSpace( authToken ) )
                 {
                     var userLoginService = new UserLoginService( new Rock.Data.RockContext() );
-                    var userLogin = userLoginService.Queryable().Where( u => u.ApiKey == authToken ).FirstOrDefault();
+                    var userLogin = userLoginService.Queryable().Where( u => u.ApiKey == authToken
+                            && ( u.ApiKeyPurpose == null || u.ApiKeyPurpose != Rock.Enums.Security.ApiKeyPurpose.Mcp ) )
+                        .FirstOrDefault();
                     if ( userLogin != null )
                     {
                         var identity = new GenericIdentity( userLogin.UserName );
@@ -170,7 +172,8 @@ namespace RockWeb
             {
                 ExceptionLogService.LogException( ex, context );
                 context.Response.StatusCode = ( int ) System.Net.HttpStatusCode.InternalServerError;
-                context.Response.Write( "error: " + ex.Message );
+                // The details are in the Exception Log; do not send them to the browser.
+                context.Response.Write( "error: An unexpected error occurred while uploading the file." );
             }
         }
 

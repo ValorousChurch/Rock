@@ -634,13 +634,12 @@ namespace RockWeb.Blocks.Reporting
         protected void btnSave_Click( object sender, EventArgs e )
         {
             cvSecurityError.IsValid = true;
-            var addAdminToCreator = GetAttributeValue( AttributeKey.AddAdministrateSecurityToItemCreator ).AsBoolean();
-            var rptCategory = CategoryCache.Get( cpCategory.SelectedValueAsInt( false ).Value );
+            var categoryErrorMessage = GetCategoryErrorMessage( cpCategory.SelectedValueAsInt() );
 
-            if ( !addAdminToCreator && !rptCategory.IsAuthorized( Authorization.EDIT, CurrentPerson ) )
+            if ( categoryErrorMessage.IsNotNullOrWhiteSpace() )
             {
                 cvSecurityError.IsValid = false;
-                cvSecurityError.ErrorMessage = string.Format( "You are not authorized to create or edit Reports for the Category '{0}'.", rptCategory.Name );
+                cvSecurityError.ErrorMessage = categoryErrorMessage;
                 return;
             }
 
@@ -668,11 +667,32 @@ namespace RockWeb.Blocks.Reporting
                 }
             }
 
+            var storedReportDataViewId = report.DataViewId;
+
             report.Name = tbName.Text;
             report.Description = tbDescription.Text;
             report.CategoryId = cpCategory.SelectedValueAsInt();
             report.EntityTypeId = etpEntityType.SelectedEntityTypeId;
             report.DataViewId = dvpDataView.SelectedValueAsInt();
+
+            /*
+                11/09/2026 - MSE
+
+                The data view of the report comes from a posted value. When it differs from the stored
+                one, the person must be able to VIEW it. An unchanged data view is kept.
+
+                Reason: Stops a report from being saved with a data view the person cannot VIEW.
+            */
+            if ( report.DataViewId.HasValue && report.DataViewId != storedReportDataViewId )
+            {
+                var reportDataView = new DataViewService( rockContext ).Get( report.DataViewId.Value );
+                if ( reportDataView == null || !reportDataView.IsAuthorized( Authorization.VIEW, CurrentPerson ) )
+                {
+                    cvSecurityError.IsValid = false;
+                    cvSecurityError.ErrorMessage = "You are not authorized to use one or more of the selected Data Views.";
+                    return;
+                }
+            }
             report.FetchTop = nbFetchTop.Text.AsIntegerOrNull();
             report.QueryHint = tbQueryHint.Text;
 
@@ -692,6 +712,13 @@ namespace RockWeb.Blocks.Reporting
 
                 // Controls will render the error messages
                 return;
+            }
+
+            // Keep what each report field stored before the fields are deleted and re-added, so unchanged data view references can be told apart from new ones.
+            var storedFields = new Dictionary<Guid, (int? DataSelectComponentEntityTypeId, string Selection)>();
+            foreach ( var storedField in report.ReportFields )
+            {
+                storedFields[storedField.Guid] = (storedField.DataSelectComponentEntityTypeId, storedField.Selection);
             }
 
             // delete all the reportFields so we can cleanly add them
@@ -782,6 +809,42 @@ namespace RockWeb.Blocks.Reporting
                 reportField.IsCommunicationMergeField = mergeFields.Contains( reportField.Guid );
                 reportField.IsCommunicationRecipientField = recipientFields.Contains( reportField.Guid );
 
+                /*
+                    11/09/2026 - MSE
+
+                    The data view that a report column references is part of the posted selection. A new or
+                    changed reference must be a data view the person can VIEW. A reference that the stored column
+                    with the same Guid and column type already holds is kept so reports built by someone else can
+                    still be saved. Nothing is saved when this fails.
+
+                    Reason: Stops a report column from being saved with a data view the person cannot VIEW.
+                */
+                if ( reportFieldType == ReportFieldType.DataSelectComponent && reportField.DataSelectComponentEntityTypeId.HasValue )
+                {
+                    var selectComponent = this.GetDataSelectComponent( rockContext, reportField.DataSelectComponentEntityTypeId.Value );
+                    var newDataViewGuid = GetReportFieldDataViewGuid( selectComponent, reportField.Selection );
+
+                    if ( newDataViewGuid.HasValue )
+                    {
+                        Guid? storedDataViewGuid = null;
+                        if ( storedFields.TryGetValue( reportField.Guid, out var storedField ) && storedField.DataSelectComponentEntityTypeId == reportField.DataSelectComponentEntityTypeId )
+                        {
+                            storedDataViewGuid = GetReportFieldDataViewGuid( selectComponent, storedField.Selection );
+                        }
+
+                        if ( newDataViewGuid != storedDataViewGuid )
+                        {
+                            var fieldDataView = new DataViewService( rockContext ).Get( newDataViewGuid.Value );
+                            if ( fieldDataView == null || !fieldDataView.IsAuthorized( Authorization.VIEW, CurrentPerson ) )
+                            {
+                                cvSecurityError.IsValid = false;
+                                cvSecurityError.ErrorMessage = "You are not authorized to use one or more of the selected Data Views.";
+                                return;
+                            }
+                        }
+                    }
+                }
+
                 report.ReportFields.Add( reportField );
             }
 
@@ -815,6 +878,18 @@ namespace RockWeb.Blocks.Reporting
             var qryParams = new Dictionary<string, string>();
             qryParams["ReportId"] = report.Id.ToString();
             NavigateToPage( RockPage.Guid, qryParams );
+        }
+
+        /// <summary>
+        /// Gets the Guid of the data view that a report column selection references.
+        /// </summary>
+        /// <param name="component">The data select component of the column.</param>
+        /// <param name="selection">The selection of the column.</param>
+        /// <returns>The data view Guid, or <c>null</c> when the column does not reference one.</returns>
+        private Guid? GetReportFieldDataViewGuid( DataSelectComponent component, string selection )
+        {
+            return ( component as Rock.Reporting.DataSelect.Group.ParticipationRateSelect )?.GetRelatedDataViewGuid( selection )
+                ?? ( component as Rock.Reporting.DataSelect.Person.GroupParticipationSelect )?.GetRelatedDataViewGuid( selection );
         }
 
         /// <summary>
@@ -954,6 +1029,38 @@ namespace RockWeb.Blocks.Reporting
             }
 
             return report;
+        }
+
+        /// <summary>
+        /// Gets the reason the current person may not save a report in the category.
+        /// </summary>
+        /// <param name="categoryId">The category the report would be saved in.</param>
+        /// <returns>The message to show, or <c>null</c> when the report may be saved in the category.</returns>
+        private string GetCategoryErrorMessage( int? categoryId )
+        {
+            /*
+                12/17/26 - JMH
+
+                A report takes its security from its category, so it may only be saved in a report category.
+                The type is checked even when the block adds Administrate security for the creator,
+                which only waives the Edit check.
+
+                Reason: Only a report category may hold a report.
+            */
+            var category = categoryId.HasValue ? CategoryCache.Get( categoryId.Value ) : null;
+            var isReportCategory = category != null && category.EntityTypeId == EntityTypeCache.GetId<Report>();
+            if ( !isReportCategory )
+            {
+                return "You must select a valid category.";
+            }
+
+            var addAdminToCreator = GetAttributeValue( AttributeKey.AddAdministrateSecurityToItemCreator ).AsBoolean();
+            if ( !addAdminToCreator && !category.IsAuthorized( Authorization.EDIT, CurrentPerson ) )
+            {
+                return string.Format( "You are not authorized to create or edit Reports for the Category '{0}'.", category.Name );
+            }
+
+            return null;
         }
 
         private int? GetIdFromPageParameter( string pageParameterKey )
@@ -1184,6 +1291,13 @@ namespace RockWeb.Blocks.Reporting
 
             if ( report == null )
             {
+                // Don't open the add form under a category the new report could not be saved in.
+                var isParentCategoryAllowed = !parentCategoryId.HasValue || GetCategoryErrorMessage( parentCategoryId ).IsNullOrWhiteSpace();
+                if ( !isParentCategoryAllowed )
+                {
+                    return;
+                }
+
                 report = new Report { Id = 0, IsSystem = false, CategoryId = parentCategoryId };
 
                 // Hide the panel drawer that shows created and last modified dates.
@@ -1431,7 +1545,7 @@ namespace RockWeb.Blocks.Reporting
             SetEditMode( false );
             hfReportId.SetValue( report.Id );
             lReadOnlyTitle.Text = report.Name.FormatAsHtmlTitle();
-            lReportDescription.Text = report.Description.ConvertMarkdownToHtml();
+            lReportDescription.Text = report.Description.ConvertMarkdownToSanitizedHtml();
 
             SetupTimeToRunLabel( report );
             SetupNumberOfRuns( report );
@@ -1440,7 +1554,7 @@ namespace RockWeb.Blocks.Reporting
             if ( report.Category != null )
             {
                 lCategory.Text = new DescriptionList()
-                    .Add( "Category", report.Category.Name )
+                    .Add( "Category", report.Category.Name.EncodeHtml() )
                     .Html;
             }
 
@@ -1452,7 +1566,7 @@ namespace RockWeb.Blocks.Reporting
                 queryParams.Add( "DataViewId", report.DataViewId.ToString() );
 
                 lDataView.Text = new DescriptionList()
-                    .Add( "Data View", $"<a href='{LinkedPageUrl( AttributeKey.DataViewPage, queryParams )}'>{report.DataView.Name}</a>" )
+                    .Add( "Data View", $"<a href='{LinkedPageUrl( AttributeKey.DataViewPage, queryParams )}'>{report.DataView.Name.EncodeHtml()}</a>" )
                     .Html;
             }
 

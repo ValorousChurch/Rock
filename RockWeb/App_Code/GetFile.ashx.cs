@@ -219,7 +219,7 @@ namespace RockWeb
             context.Response.AddHeader( "content-disposition", string.Format( "{1};filename={0}", fileName.MakeValidFileName(), sendAsAttachment ? "attachment" : "inline" ) );
             context.Response.AddHeader( "content-length", responseLength.ToString() );
 
-            AddResponseSecurityHeaders( context );
+            AddResponseSecurityHeaders( context, mimeType );
 
             rockCacheability.SetupHttpCachePolicy( context.Response.Cache );
 
@@ -310,13 +310,62 @@ namespace RockWeb
         /// call Rock's API as the viewing user. default-src 'none' additionally blocks the file from
         /// making any outbound request, preventing data exfiltration and hardening the response if the
         /// sandbox is ever relaxed. nosniff is included so a file with a benign declared type cannot be
-        /// sniffed into a dangerous one.
+        /// sniffed into a dangerous one. PDF files are the one exception to the sandbox directive,
+        /// and audio and video files get a relaxed policy so they can play when opened directly.
+        /// See the comments in the method body.
         /// </summary>
         /// <param name="context">The context.</param>
-        private void AddResponseSecurityHeaders( HttpContext context )
+        /// <param name="mimeType">The mime type the file is being sent with.</param>
+        private void AddResponseSecurityHeaders( HttpContext context, string mimeType )
         {
+            /*
+                11/16/2026 - KH
+
+                PDF files are sent without the sandbox directive. Some PDF viewer browser extensions
+                (such as Adobe Acrobat for Chrome) block a sandboxed PDF opened directly, showing
+                ERR_BLOCKED_BY_CLIENT. A response sent as application/pdf is displayed by the browser's
+                PDF viewer, never as an HTML or SVG document, so the sandbox is not what keeps script
+                from running in it. default-src 'none' and nosniff are still sent.
+
+                Reason: Issue #7153 (PDFs blocked in Chrome since the sandbox header was added).
+            */
+
+            /*
+                12/16/2026 - ZK
+
+                Audio and video files keep the sandbox but get media-src 'self' and allow-same-origin.
+                When a browser opens a media file directly, it wraps the file in a generated media
+                document that then requests the same URL. Without media-src, default-src 'none' blocks
+                that request. Without allow-same-origin, the sandbox gives the document a null origin,
+                so the request is blocked as cross-origin. allow-scripts is still not granted, so no
+                script can run in the document, and default-src 'none' still blocks every other request.
+
+                The stored mime type comes from the client, so only a plain audio/<name> or video/<name>
+                value gets this policy. A value with a comma (which a browser can read as a list of
+                types and use the last one), a structured suffix such as +xml (which a browser can
+                display as a document), or any other character keeps the strict policy.
+
+                Reason: Issue #7239 (audio and video files don't play when opened directly).
+            */
+            var mediaType = mimeType?.Split( ';' )[0].Trim();
+            var isPdf = string.Equals( mediaType, "application/pdf", StringComparison.OrdinalIgnoreCase );
+            var isAudioOrVideo = mediaType != null
+                && !mimeType.Contains( "," )
+                && Regex.IsMatch( mediaType, @"^(audio|video)/[a-z0-9][a-z0-9!#$&^_.-]*$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant );
+
             // allow-downloads keeps the attachment download path working without re-enabling scripting.
-            context.Response.AddHeader( "Content-Security-Policy", "default-src 'none'; sandbox allow-downloads" );
+            var contentSecurityPolicy = "default-src 'none'; sandbox allow-downloads";
+
+            if ( isPdf )
+            {
+                contentSecurityPolicy = "default-src 'none'";
+            }
+            else if ( isAudioOrVideo )
+            {
+                contentSecurityPolicy = "default-src 'none'; media-src 'self'; sandbox allow-downloads allow-same-origin";
+            }
+
+            context.Response.AddHeader( "Content-Security-Policy", contentSecurityPolicy );
             context.Response.AddHeader( "X-Content-Type-Options", "nosniff" );
         }
 

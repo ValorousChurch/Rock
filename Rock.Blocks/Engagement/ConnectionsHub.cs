@@ -448,7 +448,17 @@ namespace Rock.Blocks.Engagement
             };
             tempTypeRequest.LoadAttributes();
 
-            foreach ( var attribute in tempTypeRequest.Attributes.Values.Where( a => a.IsGridColumn ) )
+            /*
+                11/16/2026 - MSE
+
+                Only attributes the current person can view are offered as
+                column choices (and as attribute filters where the block has
+                them), so a denied attribute's name and edit definition are
+                never sent to the browser.
+
+                Reason: Grid attribute choices must honor attribute VIEW security.
+            */
+            foreach ( var attribute in tempTypeRequest.Attributes.Values.Where( a => a.IsGridColumn && a.IsAuthorized( Authorization.VIEW, RequestContext.CurrentPerson ) ) )
             {
                 attributesByKey[attribute.Key] = attribute;
                 typeLevelAttributeKeys.Add( attribute.Key );
@@ -463,7 +473,7 @@ namespace Rock.Blocks.Engagement
                 };
                 tempOpportunityRequest.LoadAttributes();
 
-                foreach ( var attribute in tempOpportunityRequest.Attributes.Values.Where( a => a.IsGridColumn ) )
+                foreach ( var attribute in tempOpportunityRequest.Attributes.Values.Where( a => a.IsGridColumn && a.IsAuthorized( Authorization.VIEW, RequestContext.CurrentPerson ) ) )
                 {
                     // Type-level attributes are unconditionally shown, so we do not narrow
                     // their scope by adding any opportunity Guids to them.
@@ -903,7 +913,10 @@ namespace Rock.Blocks.Engagement
 
             if ( dataView.IsPersisted() && dataView.PersistedLastRefreshDateTime.HasValue )
             {
-                return RockContext.Set<DataViewPersistedValue>().Select( e => e.EntityId ).ToList();
+                return RockContext.Set<DataViewPersistedValue>()
+                    .Where( e => e.DataViewId == dataViewId )
+                    .Select( e => e.EntityId )
+                    .ToList();
             }
             else
             {
@@ -1380,12 +1393,12 @@ namespace Rock.Blocks.Engagement
                 ConnectorOptions = connectorOptionsBag,
                 PlacementGroups = placementGroups,
                 Campuses = campusItems,
-                ConnectionOpportunityRequestAttributes = tempConnectionRequest.GetPublicAttributesForEdit( RequestContext.CurrentPerson ),
+                ConnectionOpportunityRequestAttributes = tempConnectionRequest.GetPublicAttributesForEdit( RequestContext.CurrentPerson, false, a => a.IsAuthorized( Authorization.EDIT, RequestContext.CurrentPerson ) ),
 
                 // Also include the pre-rendered edit values so that field types such as Matrix
                 // (whose edit value JSON is derived from their configuration) can render their
                 // inner attributes on a brand-new Connection Request that has no stored values.
-                ConnectionOpportunityRequestAttributeValues = tempConnectionRequest.GetPublicAttributeValuesForEdit( RequestContext.CurrentPerson )
+                ConnectionOpportunityRequestAttributeValues = tempConnectionRequest.GetPublicAttributeValuesForEdit( RequestContext.CurrentPerson, false, a => a.IsAuthorized( Authorization.EDIT, RequestContext.CurrentPerson ) )
             };
         }
 
@@ -1623,8 +1636,8 @@ namespace Rock.Blocks.Engagement
 
             entity.LoadAttributes();
 
-            bag.ConnectionRequestAttributes = entity.GetPublicAttributesForEdit( currentPerson );
-            bag.ConnectionRequestAttributeValues = entity.GetPublicAttributeValuesForEdit( currentPerson );
+            bag.ConnectionRequestAttributes = entity.GetPublicAttributesForEdit( currentPerson, false, a => a.IsAuthorized( Authorization.EDIT, currentPerson ) );
+            bag.ConnectionRequestAttributeValues = entity.GetPublicAttributeValuesForEdit( currentPerson, false, a => a.IsAuthorized( Authorization.EDIT, currentPerson ) );
 
             if ( entity.AssignedGroup != null )
             {
@@ -1670,6 +1683,14 @@ namespace Rock.Blocks.Engagement
 
                 var connectionOpportunity = new ConnectionOpportunityService( RockContext ).Get( connectionOpportunityGuid.Value );
                 if ( connectionOpportunity == null )
+                {
+                    error = ActionBadRequest( $"{ConnectionOpportunity.FriendlyTypeName} not found." );
+                    entity = null;
+                    return false;
+                }
+
+                // The opportunity must belong to the connection type the request is created under.
+                if ( connectionOpportunity.ConnectionTypeId != connectionType.Id )
                 {
                     error = ActionBadRequest( $"{ConnectionOpportunity.FriendlyTypeName} not found." );
                     entity = null;
@@ -1755,8 +1776,40 @@ namespace Rock.Blocks.Engagement
             box.IfValidProperty( nameof( box.Bag.Requester ),
                 () => entity.PersonAliasId = box.Bag.Requester.GetEntityId<PersonAlias>( RockContext ).Value );
 
-            box.IfValidProperty( nameof( box.Bag.ConnectorPersonAliasGuid ),
-                () => entity.ConnectorPersonAliasId = new PersonAliasService( RockContext ).GetId( box.Bag.ConnectorPersonAliasGuid.AsGuid() ) );
+            // A changed connector must be in the opportunity's connector list for every campus (the Edit panel list).
+            var isConnectorValid = box.IfValidProperty( nameof( box.Bag.ConnectorPersonAliasGuid ), () =>
+            {
+                var postedAlias = new PersonAliasService( RockContext ).Get( box.Bag.ConnectorPersonAliasGuid.AsGuid() );
+
+                if ( postedAlias == null )
+                {
+                    entity.ConnectorPersonAliasId = null;
+                    return true;
+                }
+
+                if ( postedAlias.Id != entity.ConnectorPersonAliasId )
+                {
+                    // The Add Connection Request dialog pre-fills a campus default connector, a stored alias
+                    // that may no longer be the person's primary alias or in a connector group.
+                    var isCampusDefaultConnector = new ConnectionOpportunityCampusService( RockContext ).Queryable()
+                        .AsNoTracking()
+                        .Any( c => c.ConnectionOpportunityId == entity.ConnectionOpportunityId
+                            && c.DefaultConnectorPersonAliasId == postedAlias.Id );
+
+                    if ( !isCampusDefaultConnector && !IsConnectorAllowedForOpportunity( entity.ConnectionOpportunityId, postedAlias.Guid, entity.ConnectorPersonAlias ) )
+                    {
+                        return false;
+                    }
+                }
+
+                entity.ConnectorPersonAliasId = postedAlias.Id;
+                return true;
+            }, true );
+
+            if ( !isConnectorValid )
+            {
+                return false;
+            }
 
             box.IfValidProperty( nameof( box.Bag.ConnectionState ), () =>
             {
@@ -1773,7 +1826,15 @@ namespace Rock.Blocks.Engagement
 
             var isConnectionStatusValid = box.IfValidProperty( nameof( box.Bag.ConnectionStatusGuid ), () =>
             {
-                var connectionStatusId = new ConnectionStatusService( RockContext ).GetId( box.Bag.ConnectionStatusGuid.AsGuid() );
+                // The status must belong to the request's connection type and be active, unless it is the current status.
+                var postedStatusGuid = box.Bag.ConnectionStatusGuid.AsGuid();
+                var connectionStatusId = new ConnectionStatusService( RockContext ).Queryable()
+                    .AsNoTracking()
+                    .Where( s => s.Guid == postedStatusGuid
+                        && s.ConnectionTypeId == entity.ConnectionTypeId
+                        && ( s.IsActive || s.Id == entity.ConnectionStatusId ) )
+                    .Select( s => ( int? ) s.Id )
+                    .FirstOrDefault();
 
                 if ( !connectionStatusId.HasValue )
                 {
@@ -1812,13 +1873,41 @@ namespace Rock.Blocks.Engagement
             box.IfValidProperty( nameof( box.Bag.Comments ),
                 () => entity.Comments = box.Bag.Comments );
 
-            box.IfValidProperty( nameof( box.Bag.RequestSourceGuid ),
-                () => entity.ConnectionTypeSourceId = new ConnectionTypeSourceService( RockContext ).GetId( box.Bag.RequestSourceGuid.AsGuid() ) );
+            // The source must belong to the request's connection type. An empty value clears it.
+            var isSourceValid = box.IfValidProperty( nameof( box.Bag.RequestSourceGuid ), () =>
+            {
+                var postedSourceGuid = box.Bag.RequestSourceGuid.AsGuid();
+
+                if ( postedSourceGuid == Guid.Empty )
+                {
+                    entity.ConnectionTypeSourceId = null;
+                    return true;
+                }
+
+                var sourceId = new ConnectionTypeSourceService( RockContext ).Queryable()
+                    .AsNoTracking()
+                    .Where( s => s.Guid == postedSourceGuid && s.ConnectionTypeId == entity.ConnectionTypeId )
+                    .Select( s => ( int? ) s.Id )
+                    .FirstOrDefault();
+
+                if ( !sourceId.HasValue )
+                {
+                    return false;
+                }
+
+                entity.ConnectionTypeSourceId = sourceId;
+                return true;
+            }, true );
+
+            if ( !isSourceValid )
+            {
+                return false;
+            }
 
             box.IfValidProperty( nameof( box.Bag.ConnectionRequestAttributeValues ), () =>
             {
                 entity.LoadAttributes( RockContext );
-                entity.SetPublicAttributeValues( box.Bag.ConnectionRequestAttributeValues, RequestContext.CurrentPerson );
+                entity.SetPublicAttributeValues( box.Bag.ConnectionRequestAttributeValues, RequestContext.CurrentPerson, false, a => a.IsAuthorized( Authorization.EDIT, RequestContext.CurrentPerson ) );
             } );
 
             return true;
@@ -2201,6 +2290,56 @@ namespace Rock.Blocks.Engagement
                 .Any( c => c.ConnectionOpportunityId == connectionRequest.ConnectionOpportunityId
                     && c.GroupTypeId == placementGroupTypeId.Value
                     && c.GroupMemberRoleId == assignedGroupMemberRoleId );
+        }
+
+        /// <summary>
+        /// Determines if the person alias is in the opportunity's connector list built by
+        /// <see cref="GetConnectorItems"/> for every campus (the Edit panel list).
+        /// </summary>
+        /// <param name="connectionOpportunityId">The identifier of the Connection Opportunity whose connectors are offered.</param>
+        /// <param name="personAliasGuid">The primary alias Guid of the person being assigned as connector.</param>
+        /// <param name="currentConnector">The optional currently assigned connector, which is always offered.</param>
+        /// <returns>True if the person is offered as a connector for the opportunity; otherwise false.</returns>
+        private bool IsConnectorAllowedForOpportunity( int connectionOpportunityId, Guid personAliasGuid, Rock.Model.PersonAlias currentConnector )
+        {
+            return GetConnectorItems( connectionOpportunityId, null, currentConnector )
+                .Any( c => c.ListItemBag.Value.AsGuid() == personAliasGuid );
+        }
+
+        /// <summary>
+        /// Determines if the person alias is in the connection type's connector list that GetOptions
+        /// builds for the Assign and Activity dialogs: active members of active, non-archived connector
+        /// groups of the active opportunities the current person can view, plus the current person.
+        /// The check runs as a single query.
+        /// </summary>
+        /// <param name="connectionTypeId">The identifier of the Connection Type whose connectors are offered.</param>
+        /// <param name="personAliasGuid">The primary alias Guid of the person being assigned as connector.</param>
+        /// <returns>True if the person is offered as a connector for the connection type; otherwise false.</returns>
+        private bool IsConnectorAllowedForConnectionType( int connectionTypeId, Guid personAliasGuid )
+        {
+            // The dialogs always offer the current person.
+            if ( RequestContext.CurrentPerson?.PrimaryAlias?.Guid == personAliasGuid )
+            {
+                return true;
+            }
+
+            var connectionType = new ConnectionTypeService( RockContext ).Get( connectionTypeId );
+            if ( connectionType == null )
+            {
+                return false;
+            }
+
+            var opportunityIds = GetViewAuthorizedConnectionOpportunityIds( connectionType ).ToList();
+
+            return new ConnectionOpportunityConnectorGroupService( RockContext ).Queryable()
+                .AsNoTracking()
+                .Where( g => g.ConnectionOpportunity.ConnectionTypeId == connectionTypeId
+                    && g.ConnectionOpportunity.IsActive
+                    && opportunityIds.Contains( g.ConnectionOpportunityId ) )
+                .Where( g => g.ConnectorGroup.IsActive && !g.ConnectorGroup.IsArchived )
+                .SelectMany( g => g.ConnectorGroup.Members )
+                .Where( m => m.GroupMemberStatus == GroupMemberStatus.Active && !m.IsArchived )
+                .Any( m => m.Person.Aliases.Any( a => a.AliasPersonId == m.PersonId && a.Guid == personAliasGuid ) );
         }
 
         /// <summary>
@@ -2666,6 +2805,20 @@ namespace Rock.Blocks.Engagement
         }
 
         /// <summary>
+        /// Gets a security grant token that lets the badge list render the requester's badges.
+        /// </summary>
+        /// <param name="requester">The person who submitted the connection request being viewed.</param>
+        /// <returns>A security grant token giving VIEW access to the requester, for the badge list.</returns>
+        private string GetRequesterBadgeGrantToken( Rock.Model.Person requester )
+        {
+            var securityGrant = new Rock.Security.SecurityGrant();
+
+            securityGrant.AddRule( new Rock.Security.SecurityGrantRules.EntitySecurityGrantRule( requester.TypeId, requester.Id ) );
+
+            return securityGrant.ToToken();
+        }
+
+        /// <summary>
         /// Builds the Connection Request Details Bag for the given Connection Request,
         /// containing all data needed to render the request detail panel. This includes
         /// request state and status, requester and connector details, placement group
@@ -2711,7 +2864,7 @@ namespace Rock.Blocks.Engagement
                 DueDate = connectionRequest.DueDate?.ToRockDateTimeOffset(),
                 CompletedDateTime = connectionRequest.ConnectedDateTime?.ToRockDateTimeOffset(),
                 DueStatus = GetDueStatus(connectionRequest.DueDate, connectionRequest.DueSoonDate, connectionRequest.ConnectionState, connectionRequest.ConnectedDateTime ),
-                Comments = connectionRequest.Comments?.ConvertMarkdownToHtml().SanitizeHtml( strict: false ),
+                Comments = connectionRequest.Comments?.ConvertMarkdownToSanitizedHtml(),
                 ConnectionTypeSource = connectionRequest.ConnectionTypeSource?.Name,
                 CelebrationText = GetCelebrationText( connectionRequest.Id ),
                 ActionItems = new List<ListItemBag>(),
@@ -2883,7 +3036,8 @@ namespace Rock.Blocks.Engagement
                 ConnectionStatus = connectionStatus,
                 Age = requesterPerson.Age,
                 Gender = requesterPerson.Gender.ToString(),
-                MaritalStatus = maritalStatus
+                MaritalStatus = maritalStatus,
+                BadgeSecurityGrantToken = GetRequesterBadgeGrantToken( requesterPerson )
             };
 
             var additionalRequestSettings = connectionRequest.ConnectionOpportunity.ConnectionType.GetConnectionTypeAdditionalSettings()?.AdditionalRequestsToShow;
@@ -2970,6 +3124,18 @@ namespace Rock.Blocks.Engagement
                 RequesterNickName = r.PersonAlias.Person.NickName,
                 RequesterLastName = r.PersonAlias.Person.LastName
             } ).ToList();
+
+            /*
+                12/02/2026 - MSE
+
+                Other requests by the same requester or in the same opportunity are listed here with
+                the opportunity, status and connector names. Show only the ones the person may view.
+
+                Reason: Prevent disclosing requests the person has no access to.
+            */
+            var viewableRequestIds = new HashSet<int>( GetViewAuthorizedConnectionRequestIds( additionalRequestsProjection.Select( r => r.RequestId ).ToList() ) );
+
+            additionalRequestsProjection = additionalRequestsProjection.Where( r => viewableRequestIds.Contains( r.RequestId ) ).ToList();
 
             return additionalRequestsProjection.Select( r => new AdditionalRequestBag
             {
@@ -3071,6 +3237,18 @@ namespace Rock.Blocks.Engagement
                         ConnectionStatusName = a.ConnectionRequest.ConnectionStatus.Name
                     } )
                     .ToList();
+
+                /*
+                    12/02/2026 - MSE
+
+                    The full activity list includes activities from other requests of the same
+                    requester. Keep only the ones whose request the person may view.
+
+                    Reason: Prevent disclosing activity notes of requests the person has no access to.
+                */
+                var viewableActivityRequestIds = new HashSet<int>( GetViewAuthorizedConnectionRequestIds( otherRequestActivities.Select( a => a.ConnectionRequestId ).Distinct().ToList() ) );
+
+                otherRequestActivities = otherRequestActivities.Where( a => viewableActivityRequestIds.Contains( a.ConnectionRequestId ) ).ToList();
 
                 entries.AddRange( otherRequestActivities.Select( a => new ActivityEntryBag
                 {
@@ -3309,7 +3487,19 @@ WHERE re.[SourceEntityTypeId] = @SourceEntityTypeId
                     if ( g.Key.CommunicationType == CommunicationType.SMS )
                     {
                         title = "SMS";
-                        content = g.Key.SMSMessage.ResolveMergeFields( mergeFields );
+
+                        /*
+                            12/18/26 - JMH
+
+                            The text message is written by the person who sent it from the request,
+                            so it renders with no Lava commands and with person tokens turned off.
+
+                            Reason: Text message senders are not trusted Lava authors.
+                        */
+                        using ( PersonTokenScope.RestrictTo( null ) )
+                        {
+                            content = g.Key.SMSMessage.ResolveMergeFields( mergeFields, new List<string>() );
+                        }
                     }
                     else
                     {
@@ -4349,6 +4539,27 @@ WHERE 1 = 1" );
 
             var newConnectorPersonAlias = new PersonAliasService( RockContext ).GetInclude( connectorPersonAliasGuid.AsGuid(), c => c.Person );
 
+            // The connector must be in the Assign dialog's list (the connection type's connectors) or
+            // the request's opportunity connectors for every campus. Requests that already have this
+            // connector are not checked. Nothing is saved until every request passes.
+            if ( newConnectorPersonAlias != null )
+            {
+                var isTypeConnector = IsConnectorAllowedForConnectionType( connectionType.Id, newConnectorPersonAlias.Guid );
+
+                foreach ( var request in connectionRequests )
+                {
+                    if ( request.ConnectorPersonAliasId == newConnectorPersonAlias.Id )
+                    {
+                        continue;
+                    }
+
+                    if ( !isTypeConnector && !IsConnectorAllowedForOpportunity( request.ConnectionOpportunityId, newConnectorPersonAlias.Guid, request.ConnectorPersonAlias ) )
+                    {
+                        return ActionBadRequest( "Connector not found." );
+                    }
+                }
+            }
+
             List<ConnectionListGridUpdateBag> gridUpdateBags = new List<ConnectionListGridUpdateBag>();
             ListItemBag connectorItem = null;
 
@@ -4456,7 +4667,9 @@ WHERE 1 = 1" );
                 {
                     continue;
                 }
-                var newStatus = connectionStatuses.Where( s => s.Guid == updateBag.ConnectionStatusGuid.AsGuid() ).FirstOrDefault();
+                // The status must be active, unless it is the request's current status.
+                var newStatus = connectionStatuses.Where( s => s.Guid == updateBag.ConnectionStatusGuid.AsGuid()
+                    && ( s.IsActive || s.Id == request.ConnectionStatusId ) ).FirstOrDefault();
                 if ( newStatus == null )
                 {
                     return ActionBadRequest( $"{ConnectionStatus.FriendlyTypeName} not found." );
@@ -4673,9 +4886,15 @@ WHERE 1 = 1" );
             var connectorPersonAlias = new PersonAliasService( RockContext ).GetInclude( bag.ConnectorPersonAliasGuid.AsGuid(), c => c.Person );
             var activityType = new ConnectionActivityTypeService( RockContext ).Get( bag.ActivityTypeGuid.AsGuid() );
 
-            if ( activityType == null )
+            // The activity type must be an active type of this connection type.
+            if ( activityType == null || !activityType.IsActive || activityType.ConnectionTypeId != connectionType.Id )
             {
                 return ActionBadRequest( "Invalid Activity Type" );
+            }
+
+            if ( connectorPersonAlias != null && !IsConnectorAllowedForConnectionType( connectionType.Id, connectorPersonAlias.Guid ) )
+            {
+                return ActionBadRequest( "Connector not found." );
             }
 
             var shouldCreatePersonNote = activityType.PersonNoteCreationBehavior == PersonNoteCreationBehavior.AlwaysCreateAPersonNote || ( activityType.PersonNoteCreationBehavior == PersonNoteCreationBehavior.AskAtActivityCreation && bag.AddPersonNote );
@@ -4901,9 +5120,17 @@ WHERE 1 = 1" );
                 return ActionBadRequest( $"{Rock.Model.ConnectionType.FriendlyTypeName} not found." );
             }
 
-            var hasActiveRequests = new ConnectionRequestService( RockContext ).Queryable().Any( cr => cr.ConnectionState == ConnectionState.Active
-                && cr.ConnectionTypeId == connectionType.Id
-                && cr.PersonAlias.Guid == requesterPersonAliasGuid );
+            var activeRequestIds = new ConnectionRequestService( RockContext ).Queryable()
+                .AsNoTracking()
+                .Where( cr => cr.ConnectionState == ConnectionState.Active
+                    && cr.ConnectionTypeId == connectionType.Id
+                    && cr.PersonAlias.Guid == requesterPersonAliasGuid )
+                .Select( cr => cr.Id )
+                .ToList();
+
+            // Only answer for requests the person can view. Request VIEW inherits
+            // from the opportunity and type and honors request security.
+            var hasActiveRequests = GetViewAuthorizedConnectionRequestIds( activeRequestIds ).Any();
 
             return ActionOk( hasActiveRequests );
         }
@@ -4927,11 +5154,31 @@ WHERE 1 = 1" );
             var isInEditMode = entity.Id != 0;
             var originalAssignedGroupId = entity.AssignedGroupId;
             var originalAssignedGroupMemberRoleId = entity.AssignedGroupMemberRoleId;
+            var originalConnectionState = entity.ConnectionState;
+            var originalConnectionStatusId = entity.ConnectionStatusId;
 
             // Update the entity instance from the information in the bag.
             if ( !UpdateEntityFromBox( entity, box ) )
             {
                 return ActionBadRequest( "Invalid data." );
+            }
+
+            // Requests are completed through the dedicated Connect actions, which run the placement checks.
+            if ( entity.ConnectionState == ConnectionState.Connected && originalConnectionState != ConnectionState.Connected )
+            {
+                return ActionBadRequest( "Use the Connect action to complete a request." );
+            }
+
+            // Moving off an active status that requires a note on completion needs a history note.
+            // Inactive statuses are skipped because the Edit panel does not ask for the note for them.
+            if ( isInEditMode && entity.ConnectionStatusId != originalConnectionStatusId )
+            {
+                var originalStatus = new ConnectionStatusService( RockContext ).Get( originalConnectionStatusId );
+
+                if ( originalStatus != null && originalStatus.IsActive && originalStatus.IsNoteRequiredOnCompletion && entity.ConnectionStatusHistoryNote.IsNullOrWhiteSpace() )
+                {
+                    return ActionBadRequest( "A note is required." );
+                }
             }
 
             // The placement group and role are used to add the requester to the group when the
@@ -5005,7 +5252,12 @@ WHERE 1 = 1" );
             }
 
             var connectionRequestStatus = new ConnectionStatusService( RockContext ).Get( bag.ConnectionStatusGuid );
-            if ( connectionRequestStatus == null || connectionRequestStatus.ConnectionTypeId != connectionRequest.ConnectionTypeId )
+            // The status must belong to the request's connection type and be active, unless it is the current status.
+            var isStatusAllowed = connectionRequestStatus != null
+                && connectionRequestStatus.ConnectionTypeId == connectionRequest.ConnectionTypeId
+                && ( connectionRequestStatus.IsActive || connectionRequestStatus.Id == connectionRequest.ConnectionStatusId );
+
+            if ( !isStatusAllowed )
             {
                 return ActionBadRequest( "Invalid Connection Status" );
             }
@@ -5217,9 +5469,28 @@ WHERE 1 = 1" );
                 return ActionBadRequest( "Invalid Activity Type." );
             }
 
+            // A changed activity type must be an active type of this connection type. The type of a
+            // system activity is never changed, so the stored type is used for the response.
+            var isSystemActivity = activity.ConnectionActivityType == null || !activity.ConnectionActivityType.ConnectionTypeId.HasValue;
+
+            if ( !isSystemActivity && activityType.Id != activity.ConnectionActivityTypeId && ( !activityType.IsActive || activityType.ConnectionTypeId != connectionType.Id ) )
+            {
+                return ActionBadRequest( "Invalid Activity Type." );
+            }
+
+            if ( isSystemActivity && activity.ConnectionActivityType != null )
+            {
+                activityType = activity.ConnectionActivityType;
+            }
+
             var connectorPersonAlias = bag.ConnectorPersonAliasGuid.IsNullOrWhiteSpace()
                 ? null
                 : new PersonAliasService( RockContext ).GetInclude( bag.ConnectorPersonAliasGuid.AsGuid(), c => c.Person );
+
+            if ( connectorPersonAlias != null && connectorPersonAlias.Id != activity.ConnectorPersonAliasId && !IsConnectorAllowedForConnectionType( connectionType.Id, connectorPersonAlias.Guid ) )
+            {
+                return ActionBadRequest( "Connector not found." );
+            }
 
             activity.Note = bag.Note;
             activity.ConnectorPersonAliasId = connectorPersonAlias?.Id;
@@ -5660,6 +5931,19 @@ WHERE 1 = 1" );
                 .Where( o => o.ConnectionTypeId == connectionType.Id )
                 .ToList();
 
+            /*
+                12/02/2026 - MSE
+
+                Opportunity names, campuses, connectors and attributes are returned for every
+                opportunity in the type. Return only the ones the person may view.
+
+                Reason: Prevent disclosing opportunities the person has no access to.
+            */
+            var connectionTypeEntity = new ConnectionTypeService( RockContext ).Get( connectionType.Id );
+            var viewableOpportunityIds = GetViewAuthorizedConnectionOpportunityIds( connectionTypeEntity );
+
+            connectionOpportunities = connectionOpportunities.Where( o => viewableOpportunityIds.Contains( o.Id ) ).ToList();
+
             var transferDetailsBag = new TransferConnectionRequestDetailsBag
             {
                 Statuses = connectionType.OrderedStatuses.ToListItemBagList(),
@@ -5788,6 +6072,12 @@ WHERE 1 = 1" );
                 newConnectorPerson = connectorInfo?.Person;
 
                 if ( !newConnectorId.HasValue )
+                {
+                    return ActionBadRequest( "Connector not found." );
+                }
+
+                // The connector must be in the destination opportunity's connector list for every campus.
+                if ( !IsConnectorAllowedForOpportunity( newOpportunity.Id, bag.ConnectorPersonAliasGuid.Value, null ) )
                 {
                     return ActionBadRequest( "Connector not found." );
                 }
@@ -5967,6 +6257,19 @@ WHERE 1 = 1" );
                 .Include( "ConnectionOpportunityCampuses.Campus" )
                 .Where( o => o.ConnectionTypeId == connectionType.Id )
                 .ToList();
+
+            /*
+                12/02/2026 - MSE
+
+                Opportunity names, campuses, connectors and attributes are returned for every
+                opportunity in the type. Return only the ones the person may view, plus the
+                request's own opportunity so the current selection still resolves.
+
+                Reason: Prevent disclosing opportunities the person has no access to.
+            */
+            var viewableOpportunityIds = GetViewAuthorizedConnectionOpportunityIds( connectionRequest.ConnectionOpportunity.ConnectionType );
+
+            connectionOpportunities = connectionOpportunities.Where( o => viewableOpportunityIds.Contains( o.Id ) || o.Id == connectionRequest.ConnectionOpportunityId ).ToList();
 
             var campuses = connectionOpportunities
                 .SelectMany( o => o.ConnectionOpportunityCampuses )
@@ -6149,6 +6452,12 @@ WHERE 1 = 1" );
                 var newConnectorId = personAliasService.GetId( bag.ConnectorPersonAliasGuid.Value );
 
                 if ( !newConnectorId.HasValue )
+                {
+                    return ActionBadRequest( "Connector not found." );
+                }
+
+                // The connector must be in the destination opportunity's connector list for every campus.
+                if ( !IsConnectorAllowedForOpportunity( newOpportunity.Id, bag.ConnectorPersonAliasGuid.Value, null ) )
                 {
                     return ActionBadRequest( "Connector not found." );
                 }
@@ -6748,7 +7057,20 @@ WHERE 1 = 1" );
                     }
                 }
 
-                _gridAttributes = availableAttributes;
+                /*
+                    11/16/2026 - MSE
+
+                    Keep only the attributes the current person can view. Every
+                    consumer reads this cached list (the row attribute loader, the
+                    grid columns and any attribute filters), so a denied attribute
+                    is never loaded into the grid, shown as a column or used to
+                    filter the requests.
+
+                    Reason: Grid attribute values must honor attribute VIEW security.
+                */
+                _gridAttributes = availableAttributes
+                    .Where( a => a.IsAuthorized( Authorization.VIEW, RequestContext.CurrentPerson ) )
+                    .ToList();
             }
 
             return _gridAttributes;

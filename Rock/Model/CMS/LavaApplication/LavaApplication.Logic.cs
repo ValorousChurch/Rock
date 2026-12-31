@@ -45,6 +45,14 @@ namespace Rock.Model
             }
         }
 
+        /// <inheritdoc/>
+        public override bool IsAllowedByDefault( string action )
+        {
+            // Applications grant VIEW through explicit rules (the save hook adds them for
+            // Rock Administrators and Lava Application Developers).
+            return action != Authorization.VIEW && base.IsAllowedByDefault( action );
+        }
+
         /// <summary>
         /// Provides custom security authorization logic. 
         /// </summary>
@@ -54,8 +62,9 @@ namespace Rock.Model
         public override bool IsAuthorized( string action, Person person )
         {
             // If the person is a Rock Admin always allow access to View/Edit/Administrate (but not Execute)
-            var isInOverrideRole = RoleCache.Get( Rock.SystemGuid.Group.GROUP_ADMINISTRATORS.AsGuid() ).IsPersonInRole( person.Guid )
-                || RoleCache.Get( SystemGuid.Group.GROUP_LAVA_APPLICATION_DEVELOPERS.AsGuid() ).IsPersonInRole( person.Guid );
+            var isInOverrideRole = person != null
+                && ( RoleCache.Get( Rock.SystemGuid.Group.GROUP_ADMINISTRATORS.AsGuid() ).IsPersonInRole( person.Guid )
+                    || RoleCache.Get( SystemGuid.Group.GROUP_LAVA_APPLICATION_DEVELOPERS.AsGuid() ).IsPersonInRole( person.Guid ) );
 
             if ( isInOverrideRole )
             {

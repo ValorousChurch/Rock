@@ -788,7 +788,7 @@ The logged-in person's information will be used to complete the registrar inform
                             newQualifier.Id = 0;
                             newQualifier.Guid = Guid.NewGuid();
                             newQualifier.IsSystem = false;
-                            newAttribute.AttributeQualifiers.Add( qualifier );
+                            newAttribute.AttributeQualifiers.Add( newQualifier );
                         }
                     }
                 }
@@ -918,6 +918,8 @@ The logged-in person's information will be used to complete the registrar inform
                 registrationTemplate = new RegistrationTemplate();
             }
 
+            var originalCategoryId = registrationTemplate.CategoryId;
+
             var notify = RegistrationNotify.None;
             foreach ( var li in cblNotify.Items.Cast<ListItem>() )
             {
@@ -945,8 +947,8 @@ The logged-in person's information will be used to complete the registrar inform
             registrationTemplate.AreDuplicateRegistrantsPrevented = cbPreventDuplicateRegistrants.Checked;
             registrationTemplate.RegistrarOption = ddlRegistrarOption.SelectedValueAsEnum<RegistrarOption>();
 
-            registrationTemplate.RegistrationWorkflowTypeId = wtpRegistrationWorkflow.SelectedValueAsInt();
-            registrationTemplate.RegistrantWorkflowTypeId = wtpRegistrantWorkflow.SelectedValueAsInt();
+            registrationTemplate.RegistrationWorkflowTypeId = GetAllowedWorkflowTypeId( wtpRegistrationWorkflow.SelectedValueAsInt(), registrationTemplate.RegistrationWorkflowTypeId );
+            registrationTemplate.RegistrantWorkflowTypeId = GetAllowedWorkflowTypeId( wtpRegistrantWorkflow.SelectedValueAsInt(), registrationTemplate.RegistrantWorkflowTypeId );
             registrationTemplate.Notify = notify;
             registrationTemplate.AddPersonNote = cbAddPersonNote.Checked;
             registrationTemplate.LoginRequired = cbLoginRequired.Checked;
@@ -1073,22 +1075,32 @@ The logged-in person's information will be used to complete the registrar inform
 
             // Perform Validation
             var validationErrors = new List<string>();
+            foreach ( var attributeName in GetInvalidRegistrantAttributeNames( registrationTemplate, rockContext ) )
+            {
+                validationErrors.Add( $"The '{attributeName.EncodeHtml()}' form field uses an attribute that does not belong to this registration template. Remove the field and add it again." );
+            }
+
             if ( ( ( registrationTemplate.SetCostOnInstance ?? false ) || registrationTemplate.Cost > 0 || FeeState.Any() )
                  && !registrationTemplate.FinancialGatewayId.HasValue )
             {
                 validationErrors.Add( "A Financial Gateway is required when the registration has a cost or additional fees or is configured to allow instances to set a cost." );
             }
 
-            // Check security on category to verify they are authorized to use it.
+            // The category decides which security rules the registration template inherits,
+            // so only accept a category that belongs to the RegistrationTemplate entity type.
             var categoryId = cpCategory.SelectedValueAsInt();
-            if ( categoryId.HasValue )
+            var category = categoryId.HasValue ? CategoryCache.Get( categoryId.Value ) : null;
+            var isRegistrationTemplateCategory = category != null && category.EntityTypeId == EntityTypeCache.GetId<RegistrationTemplate>();
+            if ( isRegistrationTemplateCategory )
             {
-                var category = CategoryCache.Get( categoryId.Value );
-                if ( !category.IsAuthorized( Authorization.EDIT, CurrentPerson ) )
+                // Edit rights to the category are only needed to add a template to it or move one into it.
+                // Saving a template that stays in its category only needs the edit rights checked above.
+                var isCategoryEditRequired = registrationTemplate.Id == 0 || categoryId != originalCategoryId;
+                if ( isCategoryEditRequired && !category.IsAuthorized( Authorization.EDIT, CurrentPerson ) )
                 {
                     var categoryValidator = cpCategory.RequiredFieldValidator;
                     categoryValidator.IsValid = false;
-                    categoryValidator.ErrorMessage = "You are not authorized to create or edit templates for the selected category.";
+                    categoryValidator.ErrorMessage = "You are not authorized to add a registration template to the selected category.";
                     return;
                 }
             }
@@ -1444,6 +1456,12 @@ The logged-in person's information will be used to complete the registrar inform
                     nbValidationError.Visible = true;
                     nbValidationError.Text = $"<ul class='list-unstyled'><li>{validationErrors.AsDelimited( "</li><li>" )}</li></ul>";
                 }
+                catch ( PropertyValidationException ex )
+                {
+                    // Nothing was saved, so leave the edits on screen.
+                    nbValidationError.Visible = true;
+                    nbValidationError.Text = ex.Message.EncodeHtml();
+                }
             }
         }
 
@@ -1475,6 +1493,72 @@ The logged-in person's information will be used to complete the registrar inform
             {
                 Helper.SaveAttributeEdits( attributeState, entityTypeId, qualifierColumn, qualifierValue, rockContext );
             }
+        }
+
+        /// <summary>
+        /// Gets the names of the attributes on registrant attribute form fields that may not be saved with the registration template.
+        /// </summary>
+        /// <param name="registrationTemplate">The registration template being saved.</param>
+        /// <param name="rockContext">The rock context.</param>
+        /// <returns>The attribute names, or an empty list when every registrant attribute may be saved.</returns>
+        private List<string> GetInvalidRegistrantAttributeNames( RegistrationTemplate registrationTemplate, RockContext rockContext )
+        {
+            var attributeIds = FormFieldsState
+                .SelectMany( s => s.Value )
+                .Where( f => f.FieldSource == RegistrationFieldSource.RegistrantAttribute )
+                .SelectMany( f => new[] { f.AttributeId ?? 0, f.Attribute?.Id ?? 0 } )
+                .Where( id => id > 0 )
+                .Distinct()
+                .ToList();
+
+            if ( !attributeIds.Any() )
+            {
+                return new List<string>();
+            }
+
+            /*
+                12/16/26 - JMH
+
+                Saving a registrant attribute moves it to this registration template, whatever it belonged to before.
+                Only an attribute this registration template owns, or a registrant attribute it already uses, may be saved.
+                Registration templates copied by an early version of Rock still share registrant attributes with the original,
+                so those are allowed too.
+
+                Reason: Saving a registration template must not change attributes that belong to something else.
+            */
+            var registrantEntityTypeId = EntityTypeCache.Get( typeof( Rock.Model.RegistrationRegistrant ) ).Id;
+            var registrationTemplateIdValue = registrationTemplate.Id.ToString();
+
+            var savedRegistrantAttributeIds = new RegistrationTemplateFormFieldService( rockContext )
+                .Queryable()
+                .Where( f =>
+                    f.RegistrationTemplateForm.RegistrationTemplateId == registrationTemplate.Id
+                    && f.FieldSource == RegistrationFieldSource.RegistrantAttribute
+                    && f.AttributeId.HasValue )
+                .Select( f => f.AttributeId.Value )
+                .ToList();
+
+            var attributes = new AttributeService( rockContext )
+                .Queryable()
+                .AsNoTracking()
+                .Where( a => attributeIds.Contains( a.Id ) )
+                .ToList();
+
+            var invalidAttributeNames = new List<string>();
+            foreach ( var attribute in attributes )
+            {
+                var isRegistrantAttribute = attribute.EntityTypeId == registrantEntityTypeId
+                    && "RegistrationTemplateId".Equals( attribute.EntityTypeQualifierColumn, StringComparison.OrdinalIgnoreCase );
+                var isOwnedOrAlreadyUsed = attribute.EntityTypeQualifierValue == registrationTemplateIdValue
+                    || savedRegistrantAttributeIds.Contains( attribute.Id );
+
+                if ( !isRegistrantAttribute || !isOwnedOrAlreadyUsed )
+                {
+                    invalidAttributeNames.Add( attribute.Name );
+                }
+            }
+
+            return invalidAttributeNames;
         }
 
         /// <summary>
@@ -1838,6 +1922,9 @@ The logged-in person's information will be used to complete the registrar inform
                         Rock.Model.Attribute attribute = new Rock.Model.Attribute();
                         edtRegistrantAttribute.GetAttributeProperties( attribute );
                         attributeFormField.Attribute = attribute;
+
+                        // The field may still hold the attribute of its previous source, so use the one from the editor.
+                        attributeFormField.AttributeId = attribute.Id > 0 ? attribute.Id : ( int? ) null;
                         attributeFormField.Id = attribute.Id;
                         attributeFormField.ShowCurrentValue = false;
                         attributeFormField.IsGridField = attribute.IsGridColumn;
@@ -2458,6 +2545,13 @@ The logged-in person's information will be used to complete the registrar inform
                 if ( parentCategoryId.HasValue )
                 {
                     parentCategory = new CategoryService( rockContext ).Get( parentCategoryId.Value );
+
+                    var isRegistrationTemplateCategory = parentCategory != null && parentCategory.EntityTypeId == EntityTypeCache.GetId<RegistrationTemplate>();
+                    if ( !isRegistrationTemplateCategory )
+                    {
+                        parentCategory = new Category();
+                        parentCategoryId = null;
+                    }
                 }
 
                 registrationTemplate = new RegistrationTemplate
@@ -2857,7 +2951,7 @@ The logged-in person's information will be used to complete the registrar inform
             hlType.Visible = registrationTemplate.Category != null;
             hlType.Text = registrationTemplate.Category != null ? registrationTemplate.Category.Name : string.Empty;
             lGroupType.Text = registrationTemplate.GroupType != null ? registrationTemplate.GroupType.Name : string.Empty;
-            lDescription.Text = registrationTemplate.Description;
+            lDescription.Text = registrationTemplate.Description.EncodeHtml();
             lRequiredSignedDocument.Text = registrationTemplate.RequiredSignatureDocumentTemplate != null ? registrationTemplate.RequiredSignatureDocumentTemplate.Name : string.Empty;
             lRequiredSignedDocument.Visible = lRequiredSignedDocument.Text.IsNotNullOrWhiteSpace();
             lWorkflowType.Text = registrationTemplate.RegistrationWorkflowType != null ? registrationTemplate.RegistrationWorkflowType.Name : string.Empty;
@@ -2874,7 +2968,7 @@ The logged-in person's information will be used to complete the registrar inform
 
                     foreach ( var formField in form.Fields.OrderBy( a => a.Order ) )
                     {
-                        var formFieldName = ( formField.Attribute != null ) ? formField.Attribute.Name : formField.PersonFieldType.ConvertToString();
+                        var formFieldName = ( formField.Attribute != null ) ? formField.Attribute.Name.EncodeHtml() : formField.PersonFieldType.ConvertToString();
                         var fieldTypeName = ( formField.Attribute != null ) ? FieldTypeCache.GetName( formField.Attribute.FieldTypeId ) : string.Empty;
                         formFieldTextBuilder.Append(
                             $@"<div class='row'>
@@ -2885,7 +2979,7 @@ The logged-in person's information will be used to complete the registrar inform
                             </div>" );
                     }
 
-                    formsSummaryTextBuilder.Append( $"<br/><strong>{form.Name}</strong>{formFieldTextBuilder}" );
+                    formsSummaryTextBuilder.Append( $"<br/><strong>{form.Name.EncodeHtml()}</strong>{formFieldTextBuilder}" );
                 }
 
                 lRegistrantFormsSummary.Text = formsSummaryTextBuilder.ToString();
@@ -2914,7 +3008,7 @@ The logged-in person's information will be used to complete the registrar inform
                 registrationAttributeTextBuilder.Append(
                     $@"<div class='row'>
                         <div class='col-sm-1'></div>
-                        <div class='col-sm-4'>{registrationAttribute.Name}</div>
+                        <div class='col-sm-4'>{registrationAttribute.Name.EncodeHtml()}</div>
                         <div class='col-sm-7'>{registrationAttribute.FieldType.Name}</div>
                     </div>" );
             }
@@ -3195,6 +3289,27 @@ The logged-in person's information will be used to complete the registrar inform
                     registrationTemplateFormEditor.Expanded = activeFormGuid.HasValue && activeFormGuid.Equals( form.Guid );
                 }
             }
+        }
+
+        /// <summary>
+        /// Gets the workflow type identifier to store from a posted workflow type picker value.
+        /// </summary>
+        /// <param name="postedWorkflowTypeId">The workflow type identifier posted by the client.</param>
+        /// <param name="currentWorkflowTypeId">The workflow type identifier currently on the registration template.</param>
+        /// <returns>The posted identifier when it is empty, unchanged or a workflow type the current person can view; otherwise the current identifier.</returns>
+        private int? GetAllowedWorkflowTypeId( int? postedWorkflowTypeId, int? currentWorkflowTypeId )
+        {
+            if ( !postedWorkflowTypeId.HasValue || postedWorkflowTypeId == currentWorkflowTypeId )
+            {
+                return postedWorkflowTypeId;
+            }
+
+            // The picker offers inactive workflow types, so only VIEW is checked.
+            var workflowType = WorkflowTypeCache.Get( postedWorkflowTypeId.Value );
+
+            return workflowType?.IsAuthorized( Authorization.VIEW, CurrentPerson ) == true
+                ? postedWorkflowTypeId
+                : currentWorkflowTypeId;
         }
 
         #endregion
@@ -4014,7 +4129,7 @@ The logged-in person's information will be used to complete the registrar inform
             var feeItemsHtml = new List<string>();
             foreach ( var feeItem in feeItems )
             {
-                var feeItemHtml = $"{feeItem.Name}-{feeItem.Cost.FormatAsCurrency()}";
+                var feeItemHtml = $"{feeItem.Name.EncodeHtml()}-{feeItem.Cost.FormatAsCurrency()}";
                 if ( feeItem.MaximumUsageCount.HasValue )
                 {
                     feeItemHtml += $" ( max: {feeItem.MaximumUsageCount.Value} )";
@@ -4093,7 +4208,7 @@ The logged-in person's information will be used to complete the registrar inform
             }
 
             var lPlacementName = e.Row.FindControl( "lPlacementName" ) as Literal;
-            lPlacementName.Text = registrationTemplatePlacement.Name;
+            lPlacementName.Text = registrationTemplatePlacement.Name.EncodeHtml();
 
             var lGroupTypeName = e.Row.FindControl( "lGroupTypeName" ) as Literal;
             lGroupTypeName.Text = GroupTypeCache.Get( registrationTemplatePlacement.GroupTypeId ).Name;
@@ -4105,7 +4220,7 @@ The logged-in person's information will be used to complete the registrar inform
                 .Select( a => a.Name )
                 .ToList();
 
-            lSharedGroupNames.Text = sharedGroupNameList.AsDelimited( ", ", " and " );
+            lSharedGroupNames.Text = sharedGroupNameList.Select( a => a.EncodeHtml() ).ToList().AsDelimited( ", ", " and " );
         }
 
         /// <summary>
@@ -4232,6 +4347,9 @@ The logged-in person's information will be used to complete the registrar inform
             {
                 RegistrationTemplatePlacementState.Remove( registrationTemplatePlacement );
 
+                // A new placement posted with this Guid must not inherit the deleted placement's groups.
+                RegistrationTemplatePlacementGuidGroupIdsState.Remove( registrationTemplatePlacement.Guid );
+
                 BindPlacementConfigurationsGrid();
             }
         }
@@ -4257,7 +4375,25 @@ The logged-in person's information will be used to complete the registrar inform
             registrationTemplatePlacement.GroupTypeId = gtpPlacementConfigurationGroupTypeEdit.SelectedGroupTypeId.Value;
             registrationTemplatePlacement.IconCssClass = tbPlacementConfigurationIconCssClass.Text;
             registrationTemplatePlacement.AllowMultiplePlacements = cbPlacementConfigurationAllowMultiple.Checked;
-            RegistrationTemplatePlacementGuidGroupIdsState.AddOrReplace( registrationTemplatePlacement.Guid, hfPlacementConfigurationSharedGroupIdList.Value.SplitDelimitedValues().AsIntegerList() );
+
+            // Groups already linked are kept as-is.
+            // Only newly posted groups must match the placement's group type and be viewable by the current person.
+            var postedGroupIds = hfPlacementConfigurationSharedGroupIdList.Value.SplitDelimitedValues().AsIntegerList();
+            var currentGroupIds = RegistrationTemplatePlacementGuidGroupIdsState.GetValueOrNull( registrationTemplatePlacement.Guid ) ?? new List<int>();
+            var newGroupIds = postedGroupIds.Except( currentGroupIds ).ToList();
+            var allowedNewGroupIds = new GroupService( new RockContext() )
+                .GetByIds( newGroupIds )
+                .ToList()
+                .Where( g => g.GroupTypeId == registrationTemplatePlacement.GroupTypeId
+                    && g.IsAuthorized( Authorization.VIEW, CurrentPerson ) )
+                .Select( g => g.Id )
+                .ToList();
+
+            var sharedGroupIds = postedGroupIds
+                .Where( id => currentGroupIds.Contains( id ) || allowedNewGroupIds.Contains( id ) )
+                .ToList();
+
+            RegistrationTemplatePlacementGuidGroupIdsState.AddOrReplace( registrationTemplatePlacement.Guid, sharedGroupIds );
             dlgPlacementConfiguration.Hide();
 
             BindPlacementConfigurationsGrid();

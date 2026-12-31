@@ -419,14 +419,14 @@ namespace RockWeb.Blocks.Connection
 
             if ( connectionRequest != null )
             {
-                breadCrumbs.Add( new BreadCrumb( connectionRequest.PersonAlias.Person.FullName, pageReference ) );
+                breadCrumbs.Add( new BreadCrumb( connectionRequest.PersonAlias.Person.FullName.EncodeHtml(), pageReference ) );
             }
             else
             {
                 var connectionOpportunity = new ConnectionOpportunityService( rockContext ).Get( PageParameter( PageParameterKey.ConnectionOpportunityId ).AsInteger() );
                 if ( connectionOpportunity != null )
                 {
-                    breadCrumbs.Add( new BreadCrumb( string.Format( "New {0} Connection Request", connectionOpportunity.Name ), pageReference ) );
+                    breadCrumbs.Add( new BreadCrumb( string.Format( "New {0} Connection Request", connectionOpportunity.Name.EncodeHtml() ), pageReference ) );
                 }
                 else
                 {
@@ -1016,6 +1016,7 @@ namespace RockWeb.Blocks.Connection
                     ddlTransferOpportunity.Items.Clear();
 
                     // Filter opportunities to only those associated with the current request's campus
+                    // Only offer opportunities the person can view. The request's own opportunity stays so the list can preselect it.
                     var currentCampusId = connectionRequest.CampusId;
                     var associatedCampusOpportunities = connectionRequest.ConnectionOpportunity.ConnectionType.ConnectionOpportunities
                         .Where(
@@ -1025,6 +1026,7 @@ namespace RockWeb.Blocks.Connection
                                 || o.ConnectionOpportunityCampuses.Any( c => currentCampusId.HasValue && c.CampusId == currentCampusId.Value )
                             )
                         )
+                        .Where( o => o.Id == connectionRequest.ConnectionOpportunityId || o.IsAuthorized( Authorization.VIEW, CurrentPerson ) )
                         .OrderBy( o => o.Order )
                         .ThenBy( o => o.Name );
 
@@ -1254,12 +1256,13 @@ namespace RockWeb.Blocks.Connection
 
                         // The target must be one of the opportunities lbTransfer_Click offers: an active opportunity
                         // of the same connection type that serves the request's campus, or any campus when the
-                        // request has none.
+                        // request has none, and one the current person can view.
                         var currentCampusId = connectionRequest.CampusId;
                         if ( newOpportunity == null
                             || !newOpportunity.IsActive
                             || newOpportunity.ConnectionTypeId != connectionRequest.ConnectionOpportunity.ConnectionTypeId
-                            || ( currentCampusId.HasValue && !newOpportunity.ConnectionOpportunityCampuses.Any( c => c.CampusId == currentCampusId.Value ) ) )
+                            || ( currentCampusId.HasValue && !newOpportunity.ConnectionOpportunityCampuses.Any( c => c.CampusId == currentCampusId.Value ) )
+                            || !newOpportunity.IsAuthorized( Authorization.VIEW, CurrentPerson ) )
                         {
                             nbTranferFailed.Visible = true;
                             return;
@@ -1364,7 +1367,10 @@ namespace RockWeb.Blocks.Connection
                     BindAttributes();
                     AddDynamicControls();
 
-                    rptSearchResult.DataSource = connectionRequest.ConnectionOpportunity.ConnectionType.ConnectionOpportunities.ToList();
+                    // Only list opportunities the person can view.
+                    rptSearchResult.DataSource = connectionRequest.ConnectionOpportunity.ConnectionType.ConnectionOpportunities
+                        .Where( o => o.Id == connectionRequest.ConnectionOpportunityId || o.IsAuthorized( Authorization.VIEW, CurrentPerson ) )
+                        .ToList();
                     rptSearchResult.DataBind();
                     ShowDialog( "Search", true );
                 }
@@ -1414,7 +1420,10 @@ namespace RockWeb.Blocks.Connection
                         }
                     }
 
-                    rptSearchResult.DataSource = qrySearch.ToList();
+                    // Only list opportunities the person can view. This runs after ToList() because it cannot be translated to SQL.
+                    rptSearchResult.DataSource = qrySearch.ToList()
+                        .Where( o => o.Id == connectionRequest.ConnectionOpportunityId || o.IsAuthorized( Authorization.VIEW, CurrentPerson ) )
+                        .ToList();
                     rptSearchResult.DataBind();
                 }
             }
@@ -2021,11 +2030,11 @@ namespace RockWeb.Blocks.Connection
 
             if ( connector != null )
             {
-                lConnectorFullName.Text = connector.FullName;
+                lConnectorFullName.Text = connector.FullName.EncodeHtml();
                 lConnectorProfilePhoto.Text = string.Format(
                     @"<div class=""board-card-photo mb-1"" style=""background-image: url( '{0}' );"" title=""{1} Profile Photo""></div>",
                     connector.PhotoUrl,
-                    connector.FullName );
+                    connector.FullName.EncodeHtml() );
             }
             else
             {
@@ -2487,7 +2496,7 @@ namespace RockWeb.Blocks.Connection
 
             BindPhoto( person );
 
-            lComments.Text = connectionRequest != null && connectionRequest.Comments != null ? connectionRequest.Comments.ConvertMarkdownToHtml().SanitizeHtml( strict: false ) : string.Empty;
+            lComments.Text = connectionRequest != null && connectionRequest.Comments != null ? connectionRequest.Comments.ConvertMarkdownToSanitizedHtml() : string.Empty;
             lRequestDate.Text = connectionRequest != null && connectionRequest.CreatedDateTime.HasValue ? connectionRequest.CreatedDateTime.Value.ToShortDateString() : string.Empty;
 
             if ( !connectionRequest.DueDate.HasValue )

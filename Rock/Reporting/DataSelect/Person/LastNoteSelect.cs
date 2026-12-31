@@ -91,10 +91,19 @@ namespace Rock.Reporting.DataSelect.Person
         /// <returns></returns>
         public override DataControlField GetGridField( Type entityType, string selection )
         {
-            BoundField result = new BoundField();
-            result.HtmlEncode = false;
+            var callbackField = new CallbackField();
 
-            return result;
+            callbackField.OnFormatDataValue += ( sender, e ) =>
+            {
+                var noteText = e.DataValue as string;
+
+                // Note text can hold the editor's line breaks and mentions, so
+                // it is shown as sanitized HTML rather than encoded. Exports
+                // keep the stored text unchanged.
+                e.FormattedValue = e.Encode ? NoteService.SanitizeNoteText( noteText ) ?? string.Empty : noteText;
+            };
+
+            return callbackField;
         }
 
         /// <summary>
@@ -203,6 +212,13 @@ namespace Rock.Reporting.DataSelect.Person
 
             // only get PersonNotes that are not Private
             var qryNotes = new NoteService( context ).Queryable().Where( a => a.NoteType.EntityTypeId == entityTypeIdPerson && a.IsPrivateNote == false );
+
+            // Filter before picking the newest note, so the cell shows the newest note the viewer may see.
+            if ( ReportingHelper.TryGetReportViewer( out var viewer ) )
+            {
+                var viewableNoteTypeIds = ReportingHelper.GetViewableNoteTypeIds( viewer, entityTypeIdPerson );
+                qryNotes = qryNotes.Where( n => viewableNoteTypeIds.Contains( n.NoteTypeId ) ).AreViewableBy( viewer?.Id );
+            }
 
             if ( noteTypeId.HasValue )
             {

@@ -245,7 +245,7 @@ namespace RockWeb.Blocks.Utility
                 pnlFileBrowser.CssClass = "is-postback";
                 pnlModalHeader.Visible = PageParameter( PageParameterKey.ModalMode ).AsBoolean();
                 pnlModalFooterActions.Visible = PageParameter( PageParameterKey.ModalMode ).AsBoolean();
-                lTitle.Text = PageParameter( PageParameterKey.Title );
+                lTitle.Text = PageParameter( PageParameterKey.Title ).EncodeHtml();
 
                 if ( PageParameter( PageParameterKey.RelativeFilePath ).IsNotNullOrWhiteSpace() )
                 {
@@ -262,8 +262,17 @@ namespace RockWeb.Blocks.Utility
                 BuildFolderTreeView();
             }
 
+            /*
+                11/25/2026 - MSE
+
+                Read the postback argument from the posted form only, not Request.Params,
+                which also includes the query string.
+
+                Reason: Only run file and folder actions from a real postback.
+            */
+
             // handle custom postback events
-            string postbackArgs = Request.Params["__EVENTARGUMENT"];
+            string postbackArgs = Page.IsPostBack ? Request.Form["__EVENTARGUMENT"] : null;
             if ( !string.IsNullOrWhiteSpace( postbackArgs ) )
             {
                 string[] nameValue = postbackArgs.Split( new char[] { ':' } );
@@ -525,6 +534,10 @@ namespace RockWeb.Blocks.Utility
                 sb.AppendLine( "<ul class='js-rocklist rocklist'>" );
 
                 string editFilePage = PageParameter( PageParameterKey.EditFilePage );
+                if ( !RockPage.Site.IsSafeRedirectUrl( editFilePage, Request.UrlProxySafe() ) )
+                {
+                    editFilePage = string.Empty;
+                }
 
                 foreach ( var filePath in fileList )
                 {
@@ -539,7 +552,7 @@ namespace RockWeb.Blocks.Utility
                     {
                         string url = editFilePage + "?RelativeFilePath=" + HttpUtility.UrlEncode( imagePath );
 
-                        editHtml = $"<a data-href='{url}' title='Edit' class='btn btn-xs btn-square btn-default js-edit-file action'><i class='ti ti-pencil'></i></a>";
+                        editHtml = $"<a data-href='{url.EncodeHtml()}' title='Edit' class='btn btn-xs btn-square btn-default js-edit-file action'><i class='ti ti-pencil'></i></a>";
                     }
 
                     string nameHtmlFormat = @"
@@ -1029,7 +1042,7 @@ namespace RockWeb.Blocks.Utility
         /// <param name="friendlyMessage">The friendly message.</param>
         private void ShowErrorMessage( Exception ex, string friendlyMessage )
         {
-            nbErrorMessage.Text = friendlyMessage;
+            nbErrorMessage.Text = friendlyMessage.EncodeHtml();
             nbErrorMessage.Visible = true;
             ExceptionLogService.LogException( ex, this.Context );
         }

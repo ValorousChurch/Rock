@@ -961,27 +961,39 @@ namespace Rock.Model
                 }
             }
 
+            /*
+                12/08/2026 - MSE
+
+                The phone and street must match exactly. A partial match (one digit, a phone with no
+                digits, or part of a street) let a form submission match a business it does not belong to.
+
+                Reason: Prevent matching an unrelated business on a partial phone number or street.
+            */
             if ( phone.IsNotNullOrWhiteSpace() )
             {
-                var workPhoneTypeId = DefinedValueCache.Get( SystemGuid.DefinedValue.PERSON_PHONE_TYPE_WORK ).Id;
                 var numericPhone = phone.AsNumeric();
-                var phnNumberMatchingQry = query.Where( p => p.PhoneNumbers.Any( n => n.NumberTypeValueId == workPhoneTypeId && n.Number.Contains( numericPhone ) ) );
-                var phnNumberMatchedPerson = phnNumberMatchingQry.FirstOrDefault();
-                if ( phnNumberMatchedPerson != null )
+                if ( numericPhone.IsNotNullOrWhiteSpace() )
                 {
-                    return phnNumberMatchedPerson;
+                    var workPhoneTypeId = DefinedValueCache.Get( SystemGuid.DefinedValue.PERSON_PHONE_TYPE_WORK ).Id;
+                    var phnNumberMatchingQry = query.Where( p => p.PhoneNumbers.Any( n => n.NumberTypeValueId == workPhoneTypeId && n.Number == numericPhone ) );
+                    var phnNumberMatchedPerson = phnNumberMatchingQry.FirstOrDefault();
+                    if ( phnNumberMatchedPerson != null )
+                    {
+                        return phnNumberMatchedPerson;
+                    }
                 }
             }
 
             if ( street1.IsNotNullOrWhiteSpace() )
             {
+                var trimmedStreet = street1.Trim();
                 var rockContext = this.Context as RockContext;
                 var groupMemberService = new GroupMemberService( rockContext );
                 int groupTypeIdFamilyOrBusiness = GroupTypeCache.GetFamilyGroupType().Id;
 
                 var personIdAddressQry = groupMemberService.Queryable()
                     .Where( m => m.Group.GroupTypeId == groupTypeIdFamilyOrBusiness )
-                    .Where( m => m.Group.GroupLocations.Any( gl => gl.Location.Street1.Contains( street1 ) ) )
+                    .Where( m => m.Group.GroupLocations.Any( gl => gl.Location.Street1 == trimmedStreet ) )
                     .Select( a => a.PersonId );
 
                 return query.Where( a => personIdAddressQry.Contains( a.Id ) ).FirstOrDefault();
@@ -1971,6 +1983,23 @@ namespace Rock.Model
                             o.GroupRole.Guid.Equals( ownerGuid ) ) )
                 .Select( m => m.Person )
                 .OrderBy( b => b.LastName );
+        }
+
+        /// <summary>
+        /// Determines whether the other person is a member of the person's
+        /// family or a business the person is a Business Contact for.
+        /// </summary>
+        /// <param name="personId">The identifier of the person.</param>
+        /// <param name="otherPersonId">The identifier of the family member or business to check.</param>
+        /// <returns><c>true</c> if the other person is in the person's family or is one of their businesses; otherwise <c>false</c>.</returns>
+        internal bool IsFamilyMemberOrBusinessOf( int personId, int otherPersonId )
+        {
+            if ( GetFamilyMembers( personId ).Any( gm => gm.PersonId == otherPersonId ) )
+            {
+                return true;
+            }
+
+            return GetBusinesses( personId ).Any( b => b.Id == otherPersonId );
         }
 
         /// <summary>

@@ -1796,12 +1796,22 @@ namespace Rock.Web.UI
                 }
                 else
                 {
-                    currentVisitorCookiePersonAlias = new PersonAliasService( rockContext ).Get( visitorKeyPersonAliasIdKey );
+                    var visitorKeyPersonAliasId = IdHasher.Instance.GetId( visitorKeyPersonAliasIdKey );
+                    currentVisitorCookiePersonAlias = visitorKeyPersonAliasId.HasValue
+                        ? new PersonAliasService( rockContext ).Get( visitorKeyPersonAliasId.Value )
+                        : null;
                     if ( currentVisitorCookiePersonAlias == null )
                     {
                         // There is a ROCK_VISITOR_KEY key with an IdKey, but that PersonAlias record
                         // isn't in the database, so it isn't a valid ROCK_VISITOR_KEY.
                         visitorKeyCookie = null;
+                    }
+                    else if ( currentPersonAlias == null && currentVisitorCookiePersonAlias.PersonId != new PersonService( rockContext ).GetOrCreateAnonymousVisitorPersonId() )
+                    {
+                        // The browser sets this cookie, so with nobody logged in it only counts when it is an
+                        // anonymous visitor alias. Otherwise this browser starts over as a new visitor.
+                        visitorKeyCookie = null;
+                        currentVisitorCookiePersonAlias = null;
                     }
                 }
             }
@@ -1941,7 +1951,7 @@ namespace Rock.Web.UI
             Personalization.SegmentFilterCookieData segmentFilterCookieData = null;
             if ( cookieValueJson != null )
             {
-                segmentFilterCookieData = cookieValueJson.FromJsonOrNull<Personalization.SegmentFilterCookieData>();
+                segmentFilterCookieData = Personalization.SegmentFilterCookieData.FromCookieValue( cookieValueJson, false );
                 bool isCookieDataValid = false;
                 if ( segmentFilterCookieData != null )
                 {
@@ -1971,7 +1981,7 @@ namespace Rock.Web.UI
                 segmentFilterCookieData.SegmentIdKeys = segmentIdKeys;
             }
 
-            AddOrUpdateCookie( new HttpCookie( Rock.Personalization.RequestCookieKey.ROCK_SEGMENT_FILTERS, segmentFilterCookieData.ToJson() ) );
+            AddOrUpdateCookie( new HttpCookie( Rock.Personalization.RequestCookieKey.ROCK_SEGMENT_FILTERS, segmentFilterCookieData.ToCookieValue() ) );
 
             this.PersonalizationSegmentIds = segmentFilterCookieData.GetSegmentIds();
         }
@@ -3033,6 +3043,11 @@ Sys.Application.add_load(function () {
                 // allowed to view.
                 if ( keyModel.Entity is ISecured securedEntity && !securedEntity.IsAuthorized( Authorization.VIEW, CurrentPerson ) )
                 {
+                    if ( keyModel.Entity is Person contextPerson && IsFamilyMemberOrBusinessOfCurrentPerson( contextPerson ) )
+                    {
+                        return keyModel.Entity;
+                    }
+
                     return null;
                 }
 
@@ -3040,6 +3055,25 @@ Sys.Application.add_load(function () {
             }
 
             return null;
+        }
+
+        /// <summary>
+        /// Determines whether the specified person is a member of the current
+        /// person's family or a business the current person is a Business Contact for.
+        /// </summary>
+        /// <param name="contextPerson">The person record from the context cookie.</param>
+        /// <returns><c>true</c> if the person is in the current person's family or is one of their businesses; otherwise <c>false</c>.</returns>
+        private bool IsFamilyMemberOrBusinessOfCurrentPerson( Person contextPerson )
+        {
+            if ( CurrentPerson == null || contextPerson == null )
+            {
+                return false;
+            }
+
+            using ( var rockContext = new RockContext() )
+            {
+                return new PersonService( rockContext ).IsFamilyMemberOrBusinessOf( CurrentPerson.Id, contextPerson.Id );
+            }
         }
 
         /// <summary>
@@ -3464,6 +3498,25 @@ Sys.Application.add_load(function () {
                 if ( personalDevice == null || personAliasId == 0 )
                 {
                     return false;
+                }
+
+                // A device that already belongs to someone may only be relinked to another alias of the same person.
+                if ( personalDevice.PersonAliasId.HasValue && personalDevice.PersonAliasId.Value != personAliasId )
+                {
+                    var personAliasService = new PersonAliasService( rockContext );
+                    var ownerPersonId = personAliasService.Queryable()
+                        .Where( a => a.Id == personalDevice.PersonAliasId.Value )
+                        .Select( a => ( int? ) a.PersonId )
+                        .FirstOrDefault();
+                    var newPersonId = personAliasService.Queryable()
+                        .Where( a => a.Id == personAliasId )
+                        .Select( a => ( int? ) a.PersonId )
+                        .FirstOrDefault();
+
+                    if ( !newPersonId.HasValue || ownerPersonId != newPersonId )
+                    {
+                        return false;
+                    }
                 }
 
                 // Assign the current Person.Alias to the device and save

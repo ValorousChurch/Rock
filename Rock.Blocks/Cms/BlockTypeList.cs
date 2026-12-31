@@ -218,6 +218,15 @@ namespace Rock.Blocks.Cms
         }
 
         /// <inheritdoc/>
+        protected override GridEntityKeyOptions GetGridEntityKeyOptions()
+        {
+            return new GridEntityKeyOptions
+            {
+                EntityTypeId = EntityTypeCache.GetId<Rock.Model.BlockType>()
+            };
+        }
+
+        /// <inheritdoc/>
         protected override GridBuilder<BlockTypeListBag> GetGridBuilder()
         {
             return new GridBuilder<BlockTypeListBag>()
@@ -314,6 +323,11 @@ namespace Rock.Blocks.Cms
         [BlockAction( "ReloadAllBlockTypeAttributes" )]
         public BlockActionResult ReloadAllBlockTypeAttributes()
         {
+            if ( !BlockCache.IsAuthorized( Authorization.EDIT, RequestContext.CurrentPerson ) )
+            {
+                return ActionBadRequest( "Not authorized to reload block type attributes." );
+            }
+
             try
             {
                 // Get the application root path.

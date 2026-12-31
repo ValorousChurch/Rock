@@ -412,7 +412,9 @@ namespace Rock.Blocks.Communication
                 ? $"Communication #{communication.Id}"
                 : communication.Name;
 
-            ResponseContext.SetPageTitle( communicationName );
+            ResponseContext.SetPageTitle( communicationName.EncodeHtml() );
+
+            // The page encodes the browser title when it writes it.
             ResponseContext.SetBrowserTitle( communicationName );
 
             box.CommunicationDetail = GetCommunicationDetailBag( communicationInfo );
@@ -908,6 +910,12 @@ namespace Rock.Blocks.Communication
                 return ActionBadRequest( $"Unable to find {CommunicationFriendlyName}." );
             }
 
+            // Make the same access check that is used when the block loads.
+            if ( !GetIsAuthorizedToView( communication ) )
+            {
+                return ActionUnauthorized( EditModeMessage.NotAuthorizedToView( CommunicationFriendlyName ) );
+            }
+
             string outcomeMessage;
 
             if ( communication.Status == CommunicationStatus.PendingApproval )
@@ -974,6 +982,12 @@ namespace Rock.Blocks.Communication
                 return ActionBadRequest( $"Unable to find {CommunicationFriendlyName}." );
             }
 
+            // Make the same access check that is used when the block loads.
+            if ( !GetIsAuthorizedToView( communication ) )
+            {
+                return ActionUnauthorized( EditModeMessage.NotAuthorizedToView( CommunicationFriendlyName ) );
+            }
+
             string outcomeMessage;
 
             if ( communication.Status == CommunicationStatus.PendingApproval )
@@ -1024,6 +1038,12 @@ namespace Rock.Blocks.Communication
             if ( communication == null )
             {
                 return ActionBadRequest( $"Unable to find {CommunicationFriendlyName}." );
+            }
+
+            // Make the same access check that is used when the block loads.
+            if ( !GetIsAuthorizedToView( communication ) )
+            {
+                return ActionUnauthorized( EditModeMessage.NotAuthorizedToView( CommunicationFriendlyName ) );
             }
 
             if ( !CanApprove )
@@ -1153,12 +1173,12 @@ namespace Rock.Blocks.Communication
             string outcomeMessage;
             var shouldRemoveTabParam = false;
 
-            if ( communication.Status == CommunicationStatus.PendingApproval
-                && !communication.IsAuthorized( Authorization.EDIT, GetCurrentPerson() ) )
+            if ( !GetIsAuthorizedToCancel( communication ) )
             {
                 return ActionUnauthorized( $"Sorry, you are not authorized to cancel this {CommunicationFriendlyName}." );
             }
-            else if ( communication.Status == CommunicationStatus.Approved
+
+            if ( communication.Status == CommunicationStatus.Approved
                 && !communication.Recipients.Any( r => r.Status == CommunicationRecipientStatus.Pending ) )
             {
                 outcomeMessage = $"Sorry, unable to cancel this {CommunicationFriendlyName} as it has already been delivered to all recipients.";
@@ -1400,6 +1420,48 @@ namespace Rock.Blocks.Communication
         }
 
         /// <summary>
+        /// Gets the person keys of the rows in the recipient grid for the communication in the page parameters.
+        /// </summary>
+        /// <param name="allowedEntityKeys">When this method returns <c>true</c>, the person keys of the recipient grid rows.</param>
+        /// <param name="errorResult">When this method returns <c>false</c>, the result to return to the client.</param>
+        /// <returns><c>true</c> if the communication was found and the current person may view it; otherwise, <c>false</c>.</returns>
+        private bool TryGetRecipientEntityKeys( out GridEntityKeys allowedEntityKeys, out BlockActionResult errorResult )
+        {
+            allowedEntityKeys = null;
+            errorResult = null;
+
+            var communication = GetCommunicationQueryFromPageParameter()?.FirstOrDefault();
+            if ( communication == null )
+            {
+                errorResult = ActionBadRequest( $"Unable to find {CommunicationFriendlyName}." );
+                return false;
+            }
+
+            if ( !GetIsAuthorizedToView( communication ) )
+            {
+                errorResult = ActionUnauthorized( EditModeMessage.NotAuthorizedToView( CommunicationFriendlyName ) );
+                return false;
+            }
+
+            // Same recipients as GetRecipientGridData, whose rows are keyed by the person IdKey.
+            var personIds = new CommunicationRecipientService( RockContext )
+                .Queryable()
+                .AsNoTracking()
+                .Where( cr =>
+                    cr.CommunicationId == communication.Id
+                    && cr.PersonAliasId.HasValue
+                )
+                .Select( cr => cr.PersonAlias.PersonId )
+                .Distinct()
+                .ToList();
+
+            allowedEntityKeys = new GridEntityKeys();
+            allowedEntityKeys.AddKeys( EntityTypeCache.Get<Person>().Id, personIds.Select( id => IdHasher.Instance.GetHash( id ) ) );
+
+            return true;
+        }
+
+        /// <summary>
         /// Creates an entity set for the subset of selected rows in the grid.
         /// </summary>
         /// <returns>An action result that contains identifier of the entity set.</returns>
@@ -1411,7 +1473,14 @@ namespace Rock.Blocks.Communication
                 return ActionBadRequest( "No entity set data was provided." );
             }
 
-            var rockEntitySet = GridHelper.CreateEntitySet( entitySet );
+            GridEntityKeys allowedEntityKeys = null;
+
+            if ( entitySet.EntityTypeKey.IsNotNullOrWhiteSpace() && !TryGetRecipientEntityKeys( out allowedEntityKeys, out var errorResult ) )
+            {
+                return errorResult;
+            }
+
+            var rockEntitySet = GridHelper.CreateEntitySet( entitySet, allowedEntityKeys );
 
             if ( rockEntitySet == null )
             {
@@ -1851,6 +1920,21 @@ namespace Rock.Blocks.Communication
 
             // In lax mode, all individuals may view all communications.
             return true;
+        }
+
+        /// <summary>
+        /// Gets whether the current person is authorized to cancel the sending of the communication.
+        /// </summary>
+        /// <param name="communication">The <see cref="Rock.Model.Communication"/> for which to check authorization.</param>
+        /// <returns>Whether the current person can edit the communication or created it.</returns>
+        private bool GetIsAuthorizedToCancel( Rock.Model.Communication communication )
+        {
+            var currentPerson = GetCurrentPerson();
+
+            // People rarely hold EDIT on their own communications, so the creator is allowed to stop their own send.
+            var isCreator = currentPerson != null && communication.CreatedByPersonAlias?.PersonId == currentPerson.Id;
+
+            return isCreator || communication.IsAuthorized( Authorization.EDIT, currentPerson );
         }
 
         /// <summary>
@@ -3013,7 +3097,7 @@ namespace Rock.Blocks.Communication
                 permissions.CanDeny = canApprove;
                 permissions.CanEdit = canApprove;
 
-                permissions.CanCancel = communication.IsAuthorized( Authorization.EDIT, currentPerson );
+                permissions.CanCancel = GetIsAuthorizedToCancel( communication );
             }
             else if ( communication.Status == CommunicationStatus.Approved )
             {
@@ -3026,7 +3110,7 @@ namespace Rock.Blocks.Communication
                     )
                     .Any();
 
-                permissions.CanCancel = hasPendingRecipients;
+                permissions.CanCancel = hasPendingRecipients && GetIsAuthorizedToCancel( communication );
 
                 // Allow them to create a copy if they have VIEW (don't require full EDIT auth).
                 permissions.CanDuplicate = communication.IsAuthorized( Authorization.VIEW, currentPerson );

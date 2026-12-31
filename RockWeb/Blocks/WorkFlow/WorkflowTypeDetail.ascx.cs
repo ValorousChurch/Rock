@@ -406,7 +406,7 @@ This {{ Workflow.WorkflowType.WorkTerm }} does not currently require your attent
                         newQualifier.Id = 0;
                         newQualifier.Guid = Guid.NewGuid();
                         newQualifier.IsSystem = false;
-                        newAttribute.AttributeQualifiers.Add( qualifier );
+                        newAttribute.AttributeQualifiers.Add( newQualifier );
 
                         guidXref.Add( qualifier.Guid, newQualifier.Guid );
                     }
@@ -443,7 +443,7 @@ This {{ Workflow.WorkflowType.WorkTerm }} does not currently require your attent
                             newQualifier.Id = 0;
                             newQualifier.Guid = Guid.NewGuid();
                             newQualifier.IsSystem = false;
-                            newAttribute.AttributeQualifiers.Add( qualifier );
+                            newAttribute.AttributeQualifiers.Add( newQualifier );
 
                             guidXref.Add( qualifier.Guid, newQualifier.Guid );
                         }
@@ -631,6 +631,23 @@ This {{ Workflow.WorkflowType.WorkTerm }} does not currently require your attent
         /// <param name="e">The <see cref="EventArgs" /> instance containing the event data.</param>
         protected void btnSave_Click( object sender, EventArgs e )
         {
+            try
+            {
+                SaveWorkflowType();
+            }
+            catch ( PropertyValidationException ex )
+            {
+                // Nothing was saved, so leave the edits on screen.
+                nbValidationError.Text = ex.Message.EncodeHtml();
+                nbValidationError.Visible = true;
+            }
+        }
+
+        /// <summary>
+        /// Saves the workflow type that is being edited.
+        /// </summary>
+        private void SaveWorkflowType()
+        {
             ParseControls( true );
 
             var rockContext = new RockContext();
@@ -703,6 +720,18 @@ This {{ Workflow.WorkflowType.WorkTerm }} does not currently require your attent
             workflowType.Name = tbName.Text;
             workflowType.Description = tbDescription.Text;
             workflowType.CategoryId = cpCategory.SelectedValueAsInt();
+
+            // The category decides which security rules the workflow type inherits,
+            // so only accept a category that belongs to the WorkflowType entity type.
+            if ( workflowType.CategoryId.HasValue )
+            {
+                var selectedCategory = CategoryCache.Get( workflowType.CategoryId.Value );
+                if ( selectedCategory == null || selectedCategory.EntityTypeId != EntityTypeCache.GetId<WorkflowType>() )
+                {
+                    validationErrors.Add( "Category must be a workflow type category." );
+                }
+            }
+
             workflowType.WorkTerm = tbWorkTerm.Text;
             workflowType.ModifiedByPersonAliasId = CurrentPersonAliasId;
             workflowType.ModifiedDateTime = RockDateTime.Now;
@@ -1005,6 +1034,14 @@ This {{ Workflow.WorkflowType.WorkTerm }} does not currently require your attent
                 // Cancelling on Edit.  Return to Details
                 WorkflowTypeService service = new WorkflowTypeService( new RockContext() );
                 WorkflowType item = service.Get( int.Parse( hfWorkflowTypeId.Value ) );
+
+                // The workflow type id comes from a hidden field, so re-check view rights.
+                if ( item == null || !CanViewWorkflowType( item ) )
+                {
+                    ShowDetail();
+                    return;
+                }
+
                 ShowReadonlyDetails( item );
             }
         }
@@ -1437,10 +1474,25 @@ This {{ Workflow.WorkflowType.WorkTerm }} does not currently require your attent
         }
 
         /// <summary>
+        /// Determines whether the current person can view the workflow type, including system workflow types.
+        /// </summary>
+        /// <param name="workflowType">The workflow type.</param>
+        /// <returns><c>true</c> if the current person can view the workflow type; otherwise, <c>false</c>.</returns>
+        private bool CanViewWorkflowType( WorkflowType workflowType )
+        {
+            return IsUserAuthorized( Authorization.EDIT )
+                || workflowType.IsAuthorized( Authorization.VIEW, CurrentPerson )
+                || workflowType.IsAuthorized( Authorization.EDIT, CurrentPerson )
+                || workflowType.IsAuthorized( Authorization.ADMINISTRATE, CurrentPerson );
+        }
+
+        /// <summary>
         /// Shows the detail.
         /// </summary>
         private void ShowDetail()
         {
+            nbNotAuthorizedToView.Visible = false;
+
             int? workflowTypeId = PageParameter( "WorkflowTypeId" ).AsIntegerOrNull();
             int? parentCategoryId = PageParameter( "ParentCategoryId" ).AsIntegerOrNull();
 
@@ -1474,12 +1526,25 @@ This {{ Workflow.WorkflowType.WorkTerm }} does not currently require your attent
             else
             {
                 workflowType = new WorkflowTypeService( rockContext ).Get( workflowTypeId.Value );
-                pdAuditDetails.SetEntity( workflowType, ResolveRockUrl( "~" ) );
             }
 
             if ( workflowType == null )
             {
                 return;
+            }
+
+            if ( workflowType.Id > 0 && !CanViewWorkflowType( workflowType ) )
+            {
+                pnlDetails.Visible = false;
+                nbNotAuthorizedToView.Heading = "Information";
+                nbNotAuthorizedToView.Text = "You are not authorized to view this workflow type.";
+                nbNotAuthorizedToView.Visible = true;
+                return;
+            }
+
+            if ( workflowType.Id > 0 )
+            {
+                pdAuditDetails.SetEntity( workflowType, ResolveRockUrl( "~" ) );
             }
 
             pnlDetails.Visible = true;

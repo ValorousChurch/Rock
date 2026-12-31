@@ -408,8 +408,20 @@ namespace Rock.Blocks.Communication
             {
                 if ( newCategoryGuid.HasValue )
                 {
-                    communicationTemplate.Category = new CategoryService( this.RockContext ).Get( newCategoryGuid.Value );
-                    communicationTemplate.CategoryId = communicationTemplate.Category?.Id;
+                    // The template inherits its security from its category, so only
+                    // accept a communication template category the person can EDIT.
+                    var newCategory = new CategoryService( this.RockContext ).Get( newCategoryGuid.Value );
+                    var isCategoryAllowed = newCategory != null
+                        && newCategory.EntityTypeId == EntityTypeCache.GetId<CommunicationTemplate>()
+                        && newCategory.IsAuthorized( Authorization.EDIT, currentPerson );
+
+                    if ( !isCategoryAllowed )
+                    {
+                        return ActionBadRequest( "Invalid category." );
+                    }
+
+                    communicationTemplate.Category = newCategory;
+                    communicationTemplate.CategoryId = newCategory.Id;
                 }
                 else
                 {
@@ -472,6 +484,15 @@ namespace Rock.Blocks.Communication
                 {
                     if ( newSmsFromSystemPhoneNumberGuid.HasValue )
                     {
+                        var isSmsFromNumberAllowed = SystemPhoneNumberCache.All( false )
+                            .Any( spn => spn.Guid == newSmsFromSystemPhoneNumberGuid.Value
+                                && spn.IsAuthorized( Authorization.VIEW, currentPerson ) );
+
+                        if ( !isSmsFromNumberAllowed )
+                        {
+                            return ActionBadRequest( "Invalid SMS from number." );
+                        }
+
                         communicationTemplate.SmsFromSystemPhoneNumber = new SystemPhoneNumberService( this.RockContext ).Get( newSmsFromSystemPhoneNumberGuid.Value );
                         communicationTemplate.SmsFromSystemPhoneNumberId = communicationTemplate.SmsFromSystemPhoneNumber?.Id;
                     }
@@ -602,7 +623,20 @@ namespace Rock.Blocks.Communication
         public BlockActionResult GetPreviewMessage( CommunicationTemplateDetailGetPreviewMessageRequestBag bag )
         {
             var mergeFields = this.RequestContext.GetCommonMergeFields();
-            var resolvedPreviewHtml = bag.Message.ResolveMergeFields( mergeFields );
+
+            /*
+                12/10/26 - JMH
+
+                The message comes from the request,
+                so it renders with no Lava commands and with person tokens turned off.
+
+                Reason: The caller controls the message.
+            */
+            string resolvedPreviewHtml;
+            using ( PersonTokenScope.RestrictTo( null ) )
+            {
+                resolvedPreviewHtml = bag.Message.ResolveMergeFields( mergeFields, new List<string>() );
+            }
 
             if ( bag.IsCssInlined )
             {

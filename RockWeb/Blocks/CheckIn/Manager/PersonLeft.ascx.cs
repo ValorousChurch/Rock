@@ -677,7 +677,7 @@ namespace RockWeb.Blocks.CheckIn.Manager
             if ( isAdult && adultCategoryGuid.HasValue )
             {
                 avcAdultAttributes.IncludedCategoryNames = new string[] { CategoryCache.Get( adultCategoryGuid.Value ).Name };
-                avcAdultAttributes.AddDisplayControls( person );
+                avcAdultAttributes.AddDisplayControls( person, Authorization.VIEW, CurrentPerson );
 
                 pnlAdultFields.Visible = avcAdultAttributes.GetDisplayedAttributes().Any();
             }
@@ -685,7 +685,7 @@ namespace RockWeb.Blocks.CheckIn.Manager
             if ( isChild && childCategoryGuid.HasValue )
             {
                 avcChildAttributes.IncludedCategoryNames = new string[] { CategoryCache.Get( childCategoryGuid.Value ).Name };
-                avcChildAttributes.AddDisplayControls( person );
+                avcChildAttributes.AddDisplayControls( person, Authorization.VIEW, CurrentPerson );
 
                 pnlChildFields.Visible = avcChildAttributes.GetDisplayedAttributes().Any();
             }
@@ -803,15 +803,21 @@ namespace RockWeb.Blocks.CheckIn.Manager
                 return;
             }
 
+            // Only use a snippet from the list this block offers to the current person.
+            var snippet = GetSnippets().FirstOrDefault( s => s.Id == snippetId.Value );
+            if ( snippet == null )
+            {
+                ResetSms();
+                DisplaySmsError( "The snippet could not be loaded." );
+                return;
+            }
+
             var rockContext = new RockContext();
-            var snippetService = new SnippetService( rockContext );
             var personService = new PersonService( rockContext );
 
             Guid personGuid = GetPersonGuid();
             var person = personService.Queryable( true, true ).Include( a => a.PhoneNumbers ).Include( a => a.RecordStatusValue )
                 .FirstOrDefault( a => a.Guid == personGuid );
-
-            var snippet = snippetService.Get( snippetId.Value );
 
             var mergeFields = Rock.Lava.LavaHelper.GetCommonMergeFields( RockPage, CurrentPerson );
             mergeFields.Add( "Person", person );

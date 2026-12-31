@@ -826,8 +826,6 @@ namespace Rock.Rest.v2
             editedLocation.County = options.Locality;
             editedLocation.Country = options.Country.IsNotNullOrWhiteSpace() ? options.Country : defaultCountryCode;
 
-            var locationService = new LocationService( new RockContext() );
-
             string validationMessage;
 
             var isValid = LocationService.ValidateLocationAddressRequirements( editedLocation, out validationMessage );
@@ -838,16 +836,18 @@ namespace Rock.Rest.v2
             }
             else
             {
-                editedLocation = locationService.Get( editedLocation.Street1, editedLocation.Street2, editedLocation.City, editedLocation.State, editedLocation.County, editedLocation.PostalCode, editedLocation.Country, null );
+                editedLocation.Street1 = editedLocation.Street1.FixCase();
+                editedLocation.Street2 = editedLocation.Street2.FixCase();
+                editedLocation.City = editedLocation.City.FixCase();
 
                 /*
                     10/19/2026 - MSE
 
-                    The address picker renders this string as HTML and the lookup can return an
-                    existing stored location, so the address text is encoded before the line
-                    breaks become <br>. The Address bag fields stay raw; they fill text inputs.
+                    The address picker renders this string as HTML, so the address text is
+                    encoded before the line breaks become <br>. The Address bag fields stay raw;
+                    they fill text inputs.
 
-                    Reason: Stored address text must not render as HTML.
+                    Reason: Address text must not render as HTML.
                 */
                 addressString = editedLocation.GetFullStreetAddress().EncodeHtml().ConvertCrLfToHtmlBr();
             }
@@ -883,27 +883,20 @@ namespace Rock.Rest.v2
         [Rock.SystemGuid.RestActionGuid( "9258BA75-F922-4607-A2C0-036141621F0E" )]
         public IActionResult AddressControlGetStreetAddressString( [FromBody] AddressControlBag address )
         {
-            Location editedLocation;
             var globalAttributesCache = GlobalAttributesCache.Get();
             var orgCountryCode = globalAttributesCache.OrganizationCountry;
             var defaultCountryCode = string.IsNullOrWhiteSpace( orgCountryCode ) ? "US" : orgCountryCode;
 
-            var locationService = new LocationService( new RockContext() );
-            editedLocation = locationService.Get( address.Street1, address.Street2, address.City, address.State, address.Locality, address.PostalCode, address.Country.IsNotNullOrWhiteSpace() ? address.Country : defaultCountryCode, null );
-
-            if ( editedLocation == null )
+            var editedLocation = new Location
             {
-                editedLocation = new Location
-                {
-                    Street1 = address.Street1.FixCase(),
-                    Street2 = address.Street2.FixCase(),
-                    City = address.City.FixCase(),
-                    State = address.State,
-                    County = address.Locality,
-                    PostalCode = address.PostalCode,
-                    Country = address.Country
-                };
-            }
+                Street1 = address.Street1.FixCase(),
+                Street2 = address.Street2.FixCase(),
+                City = address.City.FixCase(),
+                State = address.State,
+                County = address.Locality,
+                PostalCode = address.PostalCode,
+                Country = address.Country.IsNotNullOrWhiteSpace() ? address.Country : defaultCountryCode
+            };
 
             /*
                 10/19/2026 - MSE
@@ -1876,15 +1869,29 @@ namespace Rock.Rest.v2
         }
 
         /// <summary>
-        /// Gets the asset storage provider [cache] and associated asset storage component using the ID stored in the hidden field.
+        /// Gets the asset storage provider [cache] and associated asset storage component if the current person can view the provider.
         /// </summary>
-        /// <returns>The asset storage provider and component.</returns>
+        /// <param name="assetStorageProviderId">The asset storage provider identifier.</param>
+        /// <returns>The asset storage provider and component, or <c>null</c> values if the provider doesn't exist or the current person can't view it.</returns>
         private (AssetStorageProviderCache provider, AssetStorageComponent component) GetAssetStorageProvider( int assetStorageProviderId )
         {
-            var provider = AssetStorageProviderCache.Get( assetStorageProviderId );
-            var component = provider?.AssetStorageComponent;
+            /*
+                12/04/26 - JMH
 
-            return (provider, component);
+                The security grant only says the person may use the asset manager. Each asset
+                storage provider has its own VIEW rule, so every action that works with a
+                provider requires it.
+
+                Reason: Anyone with the asset manager grant could use every provider.
+            */
+            var provider = AssetStorageProviderCache.Get( assetStorageProviderId );
+
+            if ( provider == null || !provider.IsAuthorized( Security.Authorization.VIEW, RockRequestContext.CurrentPerson ) )
+            {
+                return (null, null);
+            }
+
+            return (provider, provider.AssetStorageComponent);
         }
 
         /// <summary>
@@ -1913,6 +1920,16 @@ namespace Rock.Rest.v2
                     // is never encrypted. Local roots must always decrypt.
                     if ( encryptedRoot == string.Empty && assetStorageProviderId != 0 )
                     {
+                        // Only a provider whose root folder really is blank is
+                        // issued an empty root.
+                        var provider = AssetStorageProviderCache.Get( assetStorageProviderId );
+                        var providerRoot = provider?.AssetStorageComponent?.GetRootFolder( provider.ToEntity() );
+
+                        if ( provider == null || providerRoot.IsNotNullOrWhiteSpace() )
+                        {
+                            return null;
+                        }
+
                         root = string.Empty;
                     }
                     else
@@ -2463,7 +2480,7 @@ namespace Rock.Rest.v2
         private (List<TreeItemBag>, List<string> updatedExpandedFolders) GetAssetStorageProviders( List<string> expandedFolders, AssetManagerAsset selectedFolder )
         {
             var providers = AssetStorageProviderCache.All()
-                .Where( a => a.EntityTypeId.HasValue && a.IsActive );
+                .Where( a => a.EntityTypeId.HasValue && a.IsActive && a.IsAuthorized( Security.Authorization.VIEW, RockRequestContext.CurrentPerson ) );
             var tree = new List<TreeItemBag>();
             var updatedExpandedFolders = new List<string>();
 
@@ -2937,6 +2954,17 @@ namespace Rock.Rest.v2
                     }
                 }
 
+                if ( entity is Person badgePerson )
+                {
+                    var isCurrentPerson = badgePerson.Id == RockRequestContext.CurrentPerson.Id;
+                    var isPersonGranted = grant?.IsAccessGranted( badgePerson, Security.Authorization.VIEW ) == true;
+
+                    if ( !isCurrentPerson && !isPersonGranted )
+                    {
+                        return Unauthorized();
+                    }
+                }
+
                 BadgeCache badge = BadgeCache.Get( options.BadgeTypeGuid );
 
                 if ( badge == null || badge.EntityTypeId.Value != entityTypeCache.Id )
@@ -3008,6 +3036,17 @@ namespace Rock.Rest.v2
                         || grant?.IsAccessGranted( entity, Security.Authorization.VIEW ) == true;
 
                     if ( !isAuthorized )
+                    {
+                        return Unauthorized();
+                    }
+                }
+
+                if ( entity is Person badgePerson )
+                {
+                    var isCurrentPerson = badgePerson.Id == RockRequestContext.CurrentPerson.Id;
+                    var isPersonGranted = grant?.IsAccessGranted( badgePerson, Security.Authorization.VIEW ) == true;
+
+                    if ( !isCurrentPerson && !isPersonGranted )
                     {
                         return Unauthorized();
                     }
@@ -3219,7 +3258,7 @@ namespace Rock.Rest.v2
 
                 foreach ( var item in definedType.DefinedValues )
                 {
-                    if ( item.GetAttributeValue( "TemplateBlock" ).AsGuid() == blockTemplateDefinedValue.Guid )
+                    if ( item.GetAttributeValue( "TemplateBlock" ).AsGuid() == blockTemplateDefinedValue.Guid && item.IsAuthorized( Security.Authorization.VIEW, RockRequestContext.CurrentPerson ) )
                     {
                         var iconGuid = item.GetAttributeValue( "Icon" ).AsGuid();
                         var imageUrl = FileUrlHelper.GetImageUrl( iconGuid );
@@ -4469,6 +4508,11 @@ namespace Rock.Rest.v2
                 return Unauthorized();
             }
 
+            if ( !definedType.IsAuthorized( Authorization.EDIT, RockRequestContext.CurrentPerson ) )
+            {
+                return Unauthorized();
+            }
+
             var definedValue = new DefinedValue
             {
                 Id = 0,
@@ -4482,12 +4526,24 @@ namespace Rock.Rest.v2
 
             definedValue.LoadAttributes();
 
-            var attributes = definedValue.Attributes.ToDictionary( a => a.Key, a =>
+            /*
+                12/02/2026 - MSE
+
+                The new value form must only list attributes the person may edit.
+                The endpoint's own check (REST action or security grant) is the
+                record-level gate, so only an explicit deny on the attribute is
+                honored here.
+
+                Reason: Do not expose or accept values for attributes the person is denied EDIT on.
+            */
+            var editableAttributes = definedValue.Attributes.Where( a => IsAttributeEditAllowed( a.Value ) ).ToList();
+
+            var attributes = editableAttributes.ToDictionary( a => a.Key, a =>
             {
                 return PublicAttributeHelper.GetPublicAttributeForEdit( a.Value );
             } );
 
-            var defaultValues = definedValue.Attributes.ToDictionary( a => a.Key, a =>
+            var defaultValues = editableAttributes.ToDictionary( a => a.Key, a =>
             {
                 var config = a.Value.ConfigurationValues;
                 var fieldType = a.Value.FieldType.Field;
@@ -4520,6 +4576,12 @@ namespace Rock.Rest.v2
             using ( var rockContext = new RockContext() )
             {
                 var definedType = DefinedTypeCache.Get( options.DefinedTypeGuid );
+
+                if ( definedType == null || !definedType.IsAuthorized( Authorization.EDIT, RockRequestContext.CurrentPerson ) )
+                {
+                    return Unauthorized();
+                }
+
                 var definedValue = new DefinedValue
                 {
                     Id = 0,
@@ -4545,10 +4607,9 @@ namespace Rock.Rest.v2
                 // Assign Attributes
                 Attribute.Helper.LoadAttributes( definedValue );
 
-                foreach ( KeyValuePair<string, AttributeValueCache> attr in definedValue.AttributeValues )
-                {
-                    definedValue.AttributeValues[attr.Key].Value = options.AttributeValues.GetValueOrNull( attr.Key );
-                }
+                // Only set values for attributes the person may edit (see
+                // DefinedValueEditorGetAttributes).
+                definedValue.SetPublicAttributeValues( options.AttributeValues ?? new Dictionary<string, string>(), RockRequestContext.CurrentPerson, enforceSecurity: false, attributeFilter: IsAttributeEditAllowed );
 
                 if ( !definedValue.IsValid )
                 {
@@ -4573,7 +4634,12 @@ namespace Rock.Rest.v2
                     ? AttributeCache.Get( options.UpdateAttributeGuid.Value )
                     : null;
 
-                if ( updateAttribute?.FieldType?.Field is DefinedValueFieldType )
+                // Only an attribute built on this defined type and open to adding values may be updated.
+                var isAttributeForDefinedType = updateAttribute?.FieldType?.Field is DefinedValueFieldType
+                    && updateAttribute.ConfigurationValues.GetValueOrNull( "definedtype" ).AsIntegerOrNull() == definedType.Id
+                    && updateAttribute.ConfigurationValues.GetValueOrNull( "AllowAddingNewValues" ).AsBoolean();
+
+                if ( isAttributeForDefinedType )
                 {
                     var needSave = DefinedValueFieldType.AddValueToAttributeConfiguration( updateAttribute.Id, definedValue.Id, rockContext );
 
@@ -4879,6 +4945,8 @@ namespace Rock.Rest.v2
         [Authenticate]
         [ExcludeSecurityActions( Security.Authorization.EXECUTE_READ, Security.Authorization.EXECUTE_WRITE, Security.Authorization.EXECUTE_UNRESTRICTED_READ, Security.Authorization.EXECUTE_UNRESTRICTED_WRITE )]
         [ProducesResponse( HttpStatusCode.OK, Type = typeof( ListItemBag ) )]
+        [ProducesResponse( HttpStatusCode.NotFound )]
+        [ProducesResponse( HttpStatusCode.Unauthorized )]
         [Rock.SystemGuid.RestActionGuid( "F5BD307A-FC9B-4BC2-ABDA-F338D30264B3" )]
         public IActionResult EmailEditorGetGroup( [FromBody] EmailEditorGetGroupOptionsBag options )
         {
@@ -4892,16 +4960,21 @@ namespace Rock.Rest.v2
                 return Unauthorized();
             }
 
-            var group = GroupCache.Get( options.GroupGuid );
-            var groupBag = group?.ToListItemBag();
+            using ( var rockContext = new RockContext() )
+            {
+                var group = new GroupService( rockContext ).Get( options.GroupGuid );
 
-            if ( groupBag != null )
-            {
-                return Ok( groupBag );
-            }
-            else
-            {
-                return NotFound();
+                if ( group == null )
+                {
+                    return NotFound();
+                }
+
+                if ( !IsGroupAllowedForRsvp( group, GetPerson() ) )
+                {
+                    return Unauthorized();
+                }
+
+                return Ok( group.ToListItemBag() );
             }
         }
 
@@ -5061,6 +5134,8 @@ namespace Rock.Rest.v2
         [Authenticate]
         [ExcludeSecurityActions( Security.Authorization.EXECUTE_READ, Security.Authorization.EXECUTE_WRITE, Security.Authorization.EXECUTE_UNRESTRICTED_READ, Security.Authorization.EXECUTE_UNRESTRICTED_WRITE )]
         [ProducesResponse( HttpStatusCode.NoContent )]
+        [ProducesResponse( HttpStatusCode.NotFound )]
+        [ProducesResponse( HttpStatusCode.Unauthorized )]
         [Rock.SystemGuid.RestActionGuid( "FFE635FE-3988-4286-AEC6-0ADFAC162A58" )]
         public IActionResult EmailEditorRegisterRsvpRecipients( [FromBody] EmailEditorRegisterRsvpRecipientsOptionsBag options )
         {
@@ -5076,6 +5151,18 @@ namespace Rock.Rest.v2
 
             using ( var rockContext = new RockContext() )
             {
+                var occurrence = new AttendanceOccurrenceService( rockContext ).Get( options.OccurrenceId );
+
+                if ( occurrence?.Group == null )
+                {
+                    return NotFound();
+                }
+
+                if ( !IsGroupAllowedForRsvp( occurrence.Group, GetPerson() ) )
+                {
+                    return Unauthorized();
+                }
+
                 var attendanceService = new AttendanceService( rockContext );
 
                 attendanceService.RegisterRSVPRecipients( options.OccurrenceId, options.PersonIds );
@@ -5094,6 +5181,7 @@ namespace Rock.Rest.v2
         [ExcludeSecurityActions( Security.Authorization.EXECUTE_READ, Security.Authorization.EXECUTE_WRITE, Security.Authorization.EXECUTE_UNRESTRICTED_READ, Security.Authorization.EXECUTE_UNRESTRICTED_WRITE )]
         [ProducesResponse( HttpStatusCode.OK, Type = typeof( EmailEditorAttendanceOccurrenceBag ) )]
         [ProducesResponse( HttpStatusCode.NotFound )]
+        [ProducesResponse( HttpStatusCode.Unauthorized )]
         [Rock.SystemGuid.RestActionGuid( "C8450C3D-4DD9-45D3-8020-8980D0E7CA02" )]
         public IActionResult EmailEditorGetAttendanceOccurrence( [FromBody] EmailEditorGetAttendanceOccurrenceOptionsBag options )
         {
@@ -5111,12 +5199,17 @@ namespace Rock.Rest.v2
             {
                 var attendanceOccurrence = new AttendanceOccurrenceService( rockContext ).Get( options.OccurrenceId );
 
-                if ( attendanceOccurrence == null )
+                if ( attendanceOccurrence?.Group == null )
                 {
                     return NotFound();
                 }
                 else
                 {
+                    if ( !IsGroupAllowedForRsvp( attendanceOccurrence.Group, GetPerson() ) )
+                    {
+                        return Unauthorized();
+                    }
+
                     return Ok( OccurrenceAsBag( attendanceOccurrence ) );
                 }
             }
@@ -5131,6 +5224,7 @@ namespace Rock.Rest.v2
         [Authenticate]
         [ExcludeSecurityActions( Security.Authorization.EXECUTE_READ, Security.Authorization.EXECUTE_WRITE, Security.Authorization.EXECUTE_UNRESTRICTED_READ, Security.Authorization.EXECUTE_UNRESTRICTED_WRITE )]
         [ProducesResponse( HttpStatusCode.OK, Type = typeof( List<ListItemBag> ) )]
+        [ProducesResponse( HttpStatusCode.Unauthorized )]
         [Rock.SystemGuid.RestActionGuid( "25C14E2A-36A2-46C6-8B22-848D83A6D2C9" )]
         public IActionResult EmailEditorGetFutureAttendanceOccurrences( EmailEditorGetFutureAttendanceOccurrencesOptionsBag bag )
         {
@@ -5146,10 +5240,17 @@ namespace Rock.Rest.v2
 
             using ( var rockContext = new RockContext() )
             {
+                // Load with proxies on so IsAuthorized can walk parent group security.
+                var group = new GroupService( rockContext ).Get( bag.GroupGuid );
+
+                if ( !IsGroupAllowedForRsvp( group, GetPerson() ) )
+                {
+                    return Unauthorized();
+                }
+
                 var previousProxyCreationEnabled = rockContext.Configuration.ProxyCreationEnabled;
                 rockContext.Configuration.ProxyCreationEnabled = false;
 
-                var group = new GroupService( rockContext ).Get( bag.GroupGuid );
                 var occurrences = new AttendanceOccurrenceService( rockContext )
                     .GetFutureGroupOccurrences( group, null )
                     .Select( OccurrenceAsListItemBag )
@@ -5169,6 +5270,7 @@ namespace Rock.Rest.v2
         [Authenticate]
         [ExcludeSecurityActions( Security.Authorization.EXECUTE_READ, Security.Authorization.EXECUTE_WRITE, Security.Authorization.EXECUTE_UNRESTRICTED_READ, Security.Authorization.EXECUTE_UNRESTRICTED_WRITE )]
         [ProducesResponse( HttpStatusCode.OK, Type = typeof( EmailEditorAttendanceOccurrenceBag ) )]
+        [ProducesResponse( HttpStatusCode.Unauthorized )]
         [Rock.SystemGuid.RestActionGuid( "2A8A1319-3A64-4449-876D-480FD500EAEC" )]
         public IActionResult EmailEditorCreateAttendanceOccurrence( [FromBody] EmailEditorCreateAttendanceOccurrenceOptionsBag bag )
         {
@@ -5184,6 +5286,13 @@ namespace Rock.Rest.v2
 
             using ( var rockContext = new RockContext() )
             {
+                var group = new GroupService( rockContext ).Get( bag.GroupId );
+
+                if ( !IsGroupAllowedForRsvp( group, GetPerson() ) )
+                {
+                    return Unauthorized();
+                }
+
                 var occurrence = new AttendanceOccurrenceService( rockContext )
                     .GetOrAdd( bag.OccurrenceDate, bag.GroupId, bag.LocationId, bag.ScheduleId );
 
@@ -5217,6 +5326,24 @@ namespace Rock.Rest.v2
                 ThumbnailBinaryFile = emailSection.ThumbnailBinaryFile.ToListItemBag(),
                 UsageSummary = emailSection.UsageSummary
             };
+        }
+
+        /// <summary>
+        /// Determines whether the person can use the group for email RSVPs, matching the RSVP group picker.
+        /// </summary>
+        /// <param name="group">The group the RSVP occurrence belongs to.</param>
+        /// <param name="person">The signed-in person making the request, or <c>null</c> when no one is signed in.</param>
+        /// <returns><c>true</c> if a person is signed in, the group's type has RSVP enabled and the person can view the group; otherwise <c>false</c>.</returns>
+        private static bool IsGroupAllowedForRsvp( Rock.Model.Group group, Person person )
+        {
+            if ( group == null || person == null )
+            {
+                return false;
+            }
+
+            var groupType = GroupTypeCache.Get( group.GroupTypeId );
+
+            return groupType?.EnableRSVP == true && group.IsAuthorized( Authorization.VIEW, person );
         }
 
         private static ListItemBag OccurrenceAsListItemBag( AttendanceOccurrence attendanceOccurrence )
@@ -5760,9 +5887,9 @@ namespace Rock.Rest.v2
 
             var field = fieldType.Field;
 
-            var entityValue = options.EntityValue ?? "";
-            var privateValue = field.GetPrivateEditValue( entityValue, new Dictionary<string, string>() );
-            var configurationValues = field.GetPublicConfigurationValues( new Dictionary<string, string>(), Field.ConfigurationValueUsage.Edit, privateValue );
+            // The value comes from the request, so it is not passed on. Passing it
+            // would let the caller list options they are not allowed to view.
+            var configurationValues = field.GetPublicConfigurationValues( new Dictionary<string, string>(), Field.ConfigurationValueUsage.Edit, null );
 
             return Ok( new EntityPickerGetFieldTypeConfigurationResultsBag
             {
@@ -5965,9 +6092,11 @@ namespace Rock.Rest.v2
 
                 var eventItemOccurences = new EventItemOccurrenceService( rockContext )
                     .Queryable()
+                    .Include( eio => eio.EventItem.EventCalendarItems.Select( eci => eci.EventCalendar ) )
                     .Where( eio => eio.EventItem.Guid == options.EventItem )
                     .Where( eio => options.IncludeInactive || eio.EventItem.IsActive )
                     .ToList()
+                    .Where( eio => eio.EventItem.IsAuthorized( Authorization.VIEW, RockRequestContext.CurrentPerson ) )
                     .Where( eio => eio.EventItem.GetStartTimes( lowerValue, upperValue ).Any() )
                     .Select( eio => new
                     {
@@ -6093,7 +6222,9 @@ namespace Rock.Rest.v2
             }
 
             // Get the public configuration options from the internal options (values).
-            var publicEditConfigurationValues = fieldType.GetPublicConfigurationValues( configurationValues, Field.ConfigurationValueUsage.Edit, options.DefaultValue );
+            // The posted default value is not passed on, so it cannot make
+            // options the person is not allowed to view appear in the list.
+            var publicEditConfigurationValues = fieldType.GetPublicConfigurationValues( configurationValues, Field.ConfigurationValueUsage.Edit, null );
 
             string valueFormat = null;
 
@@ -6369,6 +6500,24 @@ namespace Rock.Rest.v2
                     if ( followings.Any() )
                     {
                         return Ok();
+                    }
+
+                    /*
+                        11/16/2026 - MSE
+
+                        Following an entity shows it in the person's followed items and sends
+                        following events about it, so the person must be able to view it. People
+                        can still follow other people, because person VIEW is allowed by default.
+                        Unfollow is not checked, so a person can always stop following.
+
+                        Reason: Do not follow records the caller cannot view.
+                    */
+                    var followEntityType = EntityTypeCache.Get( options.EntityTypeGuid );
+                    var followEntity = followEntityType != null ? Reflection.GetIEntityForEntityType( followEntityType.GetEntityType(), options.EntityKey, true, rockContext ) : null;
+
+                    if ( followEntity is ISecured followSecured && !followSecured.IsAuthorized( Authorization.VIEW, RockRequestContext.CurrentPerson ) )
+                    {
+                        return Unauthorized();
                     }
 
                     var following = new Following
@@ -6669,6 +6818,8 @@ namespace Rock.Rest.v2
         [ExcludeSecurityActions( Security.Authorization.EXECUTE_READ, Security.Authorization.EXECUTE_WRITE, Security.Authorization.EXECUTE_UNRESTRICTED_READ, Security.Authorization.EXECUTE_UNRESTRICTED_WRITE )]
         [ProducesResponse( HttpStatusCode.OK, Type = typeof( GroupMemberRequirementCardGetConfigResultsBag ) )]
         [ProducesResponse( HttpStatusCode.NotFound )]
+        [ProducesResponse( HttpStatusCode.Unauthorized )]
+        [ProducesResponse( HttpStatusCode.Forbidden )]
         [Rock.SystemGuid.RestActionGuid( "E3981034-6A58-48CB-85ED-F9900AA99934" )]
         public IActionResult GroupMemberRequirementCardGetConfig( [FromBody] GroupMemberRequirementCardGetConfigOptionsBag options )
         {
@@ -6680,12 +6831,30 @@ namespace Rock.Rest.v2
             using ( var rockContext = new RockContext() )
             {
                 var currentPerson = RockRequestContext.CurrentPerson;
-                var groupRequirement = new GroupRequirementService( rockContext ).Get( options.GroupRequirementGuid );
-                var groupMemberRequirement = new GroupMemberRequirementService( rockContext ).Get( options.GroupMemberRequirementGuid );
+                if ( currentPerson == null )
+                {
+                    return Unauthorized();
+                }
 
-                if ( groupMemberRequirement == null || groupRequirement == null )
+                var groupRequirement = new GroupRequirementService( rockContext ).Get( options.GroupRequirementGuid );
+                if ( groupRequirement == null )
                 {
                     return NotFound();
+                }
+
+                var (groupMember, groupMemberRequirement) = GroupMemberRequirementCardGetGroupMemberAndRequirement( options.GroupMemberRequirementGuid, Guid.Empty, groupRequirement, rockContext );
+                if ( groupMember == null || groupMemberRequirement == null )
+                {
+                    return NotFound();
+                }
+
+                var canViewMember = groupMember.PersonId == currentPerson.Id
+                    || groupMember.Group.IsAuthorized( Authorization.EDIT, currentPerson )
+                    || groupMember.Group.IsAuthorized( Authorization.MANAGE_MEMBERS, currentPerson );
+
+                if ( !canViewMember || !groupRequirement.GroupRequirementType.IsAuthorized( Authorization.VIEW, currentPerson ) )
+                {
+                    return StatusCode( HttpStatusCode.Forbidden );
                 }
 
                 var labelKey = new
@@ -8215,7 +8384,7 @@ namespace Rock.Rest.v2
                 var definedType = DefinedTypeCache.Get( Rock.SystemGuid.DefinedType.ICON_LIBRARIES );
                 var grant = SecurityGrant.FromToken( options.SecurityGrantToken );
 
-                if ( definedType == null || ( !definedType.IsAuthorized( Rock.Security.Authorization.VIEW, RockRequestContext.CurrentPerson ) && grant?.IsAccessGranted( definedType, Security.Authorization.VIEW ) == false ) )
+                if ( definedType == null || ( !definedType.IsAuthorized( Rock.Security.Authorization.VIEW, RockRequestContext.CurrentPerson ) && grant?.IsAccessGranted( definedType, Security.Authorization.VIEW ) != true ) )
                 {
                     return NotFound();
                 }
@@ -8824,10 +8993,9 @@ namespace Rock.Rest.v2
 
                 location.LoadAttributes( rockContext );
 
-                foreach ( KeyValuePair<string, AttributeValueCache> attr in location.AttributeValues )
-                {
-                    location.AttributeValues[attr.Key].Value = options.AttributeValues.GetValueOrNull( attr.Key );
-                }
+                // Only set values for attributes the person may edit (see
+                // LocationListGetAttributes).
+                location.SetPublicAttributeValues( options.AttributeValues ?? new Dictionary<string, string>(), currentPerson, enforceSecurity: false, attributeFilter: IsAttributeEditAllowed );
 
                 if ( !location.IsValid )
                 {
@@ -10883,7 +11051,7 @@ namespace Rock.Rest.v2
             using ( var rockContext = new RockContext() )
             {
                 var registrationInstance = new Rock.Model.RegistrationInstanceService( rockContext ).Get( options.RegistrationInstanceGuid );
-                if ( registrationInstance == null )
+                if ( registrationInstance == null || !registrationInstance.IsAuthorized( Security.Authorization.VIEW, RockRequestContext.CurrentPerson ) )
                 {
                     return NotFound();
                 }
@@ -10960,12 +11128,12 @@ namespace Rock.Rest.v2
         [ExcludeSecurityActions( Security.Authorization.EXECUTE_READ, Security.Authorization.EXECUTE_WRITE, Security.Authorization.EXECUTE_UNRESTRICTED_READ, Security.Authorization.EXECUTE_UNRESTRICTED_WRITE )]
         [ProducesResponse( HttpStatusCode.OK, Type = typeof( ReminderButtonGetRemindersResultsBag ) )]
         [ProducesResponse( HttpStatusCode.BadRequest )]
+        [ProducesResponse( HttpStatusCode.Unauthorized )]
         [Rock.SystemGuid.RestActionGuid( "4D015951-9B44-4E70-99AD-8D52728ADF3E" )]
         public IActionResult ReminderButtonGetReminders( [FromBody] ReminderButtonGetRemindersOptionsBag options )
         {
             using ( var rockContext = new RockContext() )
             {
-                var reminderViewModels = ReminderButtonGetReminders( options.EntityTypeGuid, options.EntityGuid, rockContext );
                 var currentPerson = GetPerson();
                 var currentPersonId = currentPerson?.Id;
 
@@ -10975,11 +11143,30 @@ namespace Rock.Rest.v2
                 }
 
                 var entityType = EntityTypeCache.Get( options.EntityTypeGuid );
+
+                if ( entityType == null )
+                {
+                    return BadRequest();
+                }
+
                 var contextEntity = Rock.Reflection.GetIEntityForEntityType( entityType.GetEntityType(), options.EntityGuid );
 
-                // Load reminder types for this context entity.
+                if ( contextEntity == null )
+                {
+                    return BadRequest();
+                }
+
+                // The response includes the entity's display name, so the caller must be
+                // able to add a reminder to it.
                 var reminderTypeService = new ReminderTypeService( rockContext );
-                var reminderTypes = reminderTypeService.GetReminderTypesForEntityType( contextEntity.TypeId, currentPerson ).ToListItemBagList();
+                var reminderTypes = reminderTypeService.GetReminderTypesForEntity( contextEntity, currentPerson ).ToListItemBagList();
+
+                if ( !reminderTypes.Any() )
+                {
+                    return Unauthorized();
+                }
+
+                var reminderViewModels = ReminderButtonGetReminders( options.EntityTypeGuid, options.EntityGuid, rockContext );
 
                 var entityTypeName = EntityTypeCache.Get( contextEntity.TypeId ).FriendlyName;
                 if ( contextEntity.TypeId == EntityTypeCache.GetId<PersonAlias>() )
@@ -11031,6 +11218,20 @@ namespace Rock.Rest.v2
         [Rock.SystemGuid.RestActionGuid( "58DC4454-ED33-4871-9BD1-2AC9118340E2" )]
         public IActionResult ReminderButtonAddReminder( [FromBody] ReminderButtonAddReminderOptionsBag options )
         {
+            /*
+                11/16/2026 - MSE
+
+                The reminder button is only shown to signed in people, and a reminder is
+                always owned by a person. Without this check an anonymous caller could create
+                reminders assigned to any person whose Guid they hold.
+
+                Reason: Adding a reminder requires a signed in person.
+            */
+            if ( RockRequestContext.CurrentPerson == null )
+            {
+                return Unauthorized();
+            }
+
             if ( options.EntityTypeGuid.IsEmpty() || options.EntityGuid.IsEmpty() || options.ReminderTypeGuid.IsEmpty() )
             {
                 return BadRequest();
@@ -11039,6 +11240,12 @@ namespace Rock.Rest.v2
             using ( var rockContext = new RockContext() )
             {
                 var entityType = EntityTypeCache.Get( options.EntityTypeGuid );
+
+                if ( entityType == null )
+                {
+                    return BadRequest();
+                }
+
                 var contextEntity = Rock.Reflection.GetIEntityForEntityType( entityType.GetEntityType(), options.EntityGuid );
 
                 var reminderTypeService = new ReminderTypeService( new RockContext() );
@@ -11050,6 +11257,34 @@ namespace Rock.Rest.v2
                 }
 
                 if ( !reminderType.IsAuthorized( Authorization.VIEW, RockRequestContext.CurrentPerson ) )
+                {
+                    return Unauthorized();
+                }
+
+                if ( contextEntity == null )
+                {
+                    return BadRequest();
+                }
+
+                /*
+                    11/16/2026 - MSE
+
+                    A reminder type only applies to its own entity type, the same rule
+                    ReminderButtonGetReminders uses when it lists the types for the entity, and
+                    the caller must be able to view the entity the reminder is about.
+
+                    Reason: Do not add reminders to records the caller cannot view.
+                */
+                if ( reminderType.EntityTypeId != contextEntity.TypeId )
+                {
+                    return BadRequest();
+                }
+
+                var isReminderTypeAllowed = reminderTypeService
+                    .GetReminderTypesForEntity( contextEntity, RockRequestContext.CurrentPerson )
+                    .Any( t => t.Id == reminderType.Id );
+
+                if ( !isReminderTypeAllowed )
                 {
                     return Unauthorized();
                 }
@@ -11077,6 +11312,12 @@ namespace Rock.Rest.v2
                 if ( person == null && !options.AssignedToGuid.IsEmpty() )
                 {
                     personAlias = new PersonAliasService( rockContext ).Get( options.AssignedToGuid );
+                }
+
+                // An unknown assignee Guid matches neither a person nor an alias.
+                if ( personAlias == null && person?.PrimaryAliasId == null )
+                {
+                    return BadRequest();
                 }
 
                 if ( personAlias != null )
@@ -11905,7 +12146,7 @@ namespace Rock.Rest.v2
             if ( options.StructuredContentToolsValueGuid.HasValue )
             {
                 var structuredContentToolsValue = DefinedValueCache.Get( options.StructuredContentToolsValueGuid.Value );
-                if ( structuredContentToolsValue != null )
+                if ( structuredContentToolsValue != null && structuredContentToolsValue.DefinedType?.Guid == SystemGuid.DefinedType.STRUCTURED_CONTENT_EDITOR_TOOLS.AsGuid() && structuredContentToolsValue.IsAuthorized( Security.Authorization.VIEW, RockRequestContext.CurrentPerson ) )
                 {
                     structuredContentToolsConfiguration = structuredContentToolsValue.Description;
                 }
@@ -12504,23 +12745,42 @@ namespace Rock.Rest.v2
                 {
                     allAttributes.Add( attribute );
                 }
+                /*
+                    12/02/2026 - MSE
+
+                    LocationListGetAttributes only requires a signed-in person, so
+                    the bags must not carry the per-field security grant token that
+                    GetPublicAttributeForEdit creates. On later versions that token
+                    can grant asset and file manager access.
+
+                    Reason: Do not hand a security grant to any signed-in person.
+                */
                 var attributeList = allAttributes
-                    .Where( a => a.IsActive )
-                    .Select( a => new PublicAttributeBag
+                    .Where( a => a.IsActive && IsAttributeEditAllowed( a ) )
+                    .Select( a =>
                     {
-                        AttributeGuid = a.Guid,
-                        FieldTypeGuid = FieldTypeCache.Get( a.FieldTypeId ).Guid,
-                        Name = a.Name,
-                        Key = a.Key,
-                        Description = a.Description,
-                        IsRequired = a.IsRequired,
-                        Order = a.Order,
-                        ConfigurationValues = a.ConfigurationValues
+                        var bag = PublicAttributeHelper.GetPublicAttributeForEdit( a );
+
+                        bag.SecurityGrantToken = null;
+
+                        return bag;
                     } )
                     .ToList();
 
                 return attributeList;
             }
+        }
+
+        /// <summary>
+        /// Determines whether the current person is not explicitly denied
+        /// EDIT on the attribute. An attribute without an explicit rule is
+        /// allowed so the calling endpoint's own check remains the record-level gate.
+        /// </summary>
+        /// <param name="attribute">The attribute to check.</param>
+        /// <returns><c>true</c> if the attribute may be listed and set; otherwise <c>false</c>.</returns>
+        private bool IsAttributeEditAllowed( AttributeCache attribute )
+        {
+            return Authorization.AuthorizedForEntity( attribute, Authorization.EDIT, RockRequestContext.CurrentPerson ) != false;
         }
 
         /// <summary>

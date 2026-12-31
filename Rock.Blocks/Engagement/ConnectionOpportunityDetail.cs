@@ -147,6 +147,19 @@ namespace Rock.Blocks.Engagement
         }
 
         /// <summary>
+        /// Determines whether the connection type from the page parameter is
+        /// missing or can be viewed by the current person.
+        /// </summary>
+        /// <returns><c>true</c> if there is no connection type or the person can view it; otherwise <c>false</c>.</returns>
+        private bool IsConnectionTypeViewable()
+        {
+            var connectionType = GetConnectionType();
+
+            return connectionType == null
+                || connectionType.IsAuthorized( Authorization.VIEW, RequestContext.CurrentPerson );
+        }
+
+        /// <summary>
         /// Gets the connection request attributes that are scoped to the specified connection opportunity.
         /// </summary>
         /// <param name="connectionOpportunityId">The identifier of the connection opportunity.</param>
@@ -294,6 +307,222 @@ namespace Rock.Blocks.Engagement
             }
 
             RockContext.SaveChanges();
+        }
+
+        /// <summary>
+        /// Determines whether a posted reference to another entity is allowed.
+        /// An empty value and the value the row already stores are always allowed;
+        /// anything else requires the current person to be authorized for one of the
+        /// actions, or to be able to view the entity when no actions are given.
+        /// </summary>
+        /// <typeparam name="T">The type of entity the reference points to.</typeparam>
+        /// <param name="posted">The reference posted by the client.</param>
+        /// <param name="currentId">The identifier the existing row already stores, if any.</param>
+        /// <param name="actions">The actions that allow the reference, any one is enough. Defaults to <see cref="Authorization.VIEW"/>.</param>
+        /// <returns><c>true</c> if the reference is allowed; otherwise <c>false</c>.</returns>
+        private bool IsPostedReferenceAllowed<T>( ListItemBag posted, int? currentId, params string[] actions ) where T : Model<T>, new()
+        {
+            var guid = posted?.Value.AsGuidOrNull();
+
+            if ( !guid.HasValue )
+            {
+                return true;
+            }
+
+            var item = new Service<T>( RockContext ).Get( guid.Value );
+
+            if ( item == null )
+            {
+                return false;
+            }
+
+            if ( item.Id == currentId )
+            {
+                return true;
+            }
+
+            if ( actions == null || actions.Length == 0 )
+            {
+                actions = new[] { Authorization.VIEW };
+            }
+
+            return actions.Any( action => item.IsAuthorized( action, RequestContext.CurrentPerson ) );
+        }
+
+        /// <summary>
+        /// Validates the workflow types and data views posted by the client
+        /// against what the current person is allowed to select.
+        /// </summary>
+        /// <param name="box">The box that contains the posted values.</param>
+        /// <param name="entity">The connection opportunity being saved.</param>
+        /// <param name="errorMessage">On <c>false</c> return, contains the error message.</param>
+        /// <returns><c>true</c> if every posted reference is allowed; otherwise <c>false</c>.</returns>
+        private bool TryValidatePostedWorkflowReferences( ValidPropertiesBox<ConnectionOpportunityBag> box, ConnectionOpportunity entity, out string errorMessage )
+        {
+            errorMessage = null;
+
+            if ( !box.IsValidProperty( nameof( box.Bag.ConnectionWorkflows ) ) )
+            {
+                return true;
+            }
+
+            var currentWorkflows = new ConnectionWorkflowService( RockContext ).Queryable()
+                .Where( wf => wf.ConnectionOpportunityId == entity.Id )
+                .ToList()
+                .ToDictionary( wf => wf.Guid );
+
+            foreach ( var bag in ( box.Bag.ConnectionWorkflows ?? new List<ConnectionWorkflowBag>() ).Where( b => b != null ) )
+            {
+                currentWorkflows.TryGetValue( bag.Guid, out var current );
+
+                var isAllowed = IsPostedReferenceAllowed<WorkflowType>( bag.WorkflowType, current?.WorkflowTypeId );
+
+                // The save ignores the data views for any trigger other than Manual.
+                if ( isAllowed && bag.TriggerType == ConnectionWorkflowTriggerType.Manual )
+                {
+                    isAllowed = IsPostedReferenceAllowed<DataView>( bag.IncludeDataViewId, current?.IncludeDataViewId )
+                        && IsPostedReferenceAllowed<DataView>( bag.ExcludeDataViewId, current?.ExcludeDataViewId );
+                }
+
+                if ( !isAllowed )
+                {
+                    errorMessage = "One or more selected workflow types or data views are not available.";
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        /// <summary>
+        /// Validates the placement groups and connector groups posted by the client
+        /// against what the current person is allowed to select and the placement
+        /// group types the opportunity is configured for.
+        /// </summary>
+        /// <param name="box">The box that contains the posted values.</param>
+        /// <param name="entity">The connection opportunity being saved.</param>
+        /// <param name="errorMessage">On <c>false</c> return, contains the error message.</param>
+        /// <returns><c>true</c> if every posted group is allowed; otherwise <c>false</c>.</returns>
+        private bool TryValidatePostedGroups( ValidPropertiesBox<ConnectionOpportunityBag> box, ConnectionOpportunity entity, out string errorMessage )
+        {
+            errorMessage = null;
+
+            if ( box.IsValidProperty( nameof( box.Bag.ConnectorGroups ) ) )
+            {
+                var currentConnectorGroups = new ConnectionOpportunityConnectorGroupService( RockContext ).Queryable()
+                    .Where( g => g.ConnectionOpportunityId == entity.Id )
+                    .ToList()
+                    .ToDictionary( g => g.Guid );
+
+                foreach ( var bag in ( box.Bag.ConnectorGroups ?? new List<ConnectorGroupBag>() ).Where( b => b != null ) )
+                {
+                    currentConnectorGroups.TryGetValue( bag.Guid, out var current );
+
+                    if ( !IsPostedReferenceAllowed<Rock.Model.Group>( bag.ConnectorGroup, current?.ConnectorGroupId ) )
+                    {
+                        errorMessage = "One or more selected groups are not available.";
+                        return false;
+                    }
+                }
+            }
+
+            // The save only stores placement groups when the connection type has group placement enabled.
+            var connectionType = ConnectionTypeCache.Get( entity.ConnectionTypeId );
+            var isGroupPlacementEnabled = connectionType?.EnabledFeatures.HasFlag( EnabledFeatureFlags.GroupPlacement ) ?? false;
+
+            // The configs are checked before the placement groups so they are still checked when posted alone.
+            if ( isGroupPlacementEnabled && box.IsValidProperty( nameof( box.Bag.PlacementGroupConfigs ) ) )
+            {
+                var currentConfigs = new ConnectionOpportunityGroupConfigService( RockContext ).Queryable()
+                    .Where( c => c.ConnectionOpportunityId == entity.Id )
+                    .ToList()
+                    .ToDictionary( c => c.Guid );
+
+                foreach ( var bag in ( box.Bag.PlacementGroupConfigs ?? new List<PlacementGroupConfigBag>() ).Where( b => b != null && b.UseAllGroupsOfType ) )
+                {
+                    currentConfigs.TryGetValue( bag.Guid, out var current );
+
+                    // Same type resolution as the save: the posted type, else the stored one.
+                    var groupTypeId = bag.GroupType?.GetEntityId<GroupType>( RockContext ) ?? current?.GroupTypeId;
+
+                    if ( current != null && current.UseAllGroupsOfType && current.GroupTypeId == groupTypeId )
+                    {
+                        continue;
+                    }
+
+                    var groupType = groupTypeId.HasValue ? GroupTypeCache.Get( groupTypeId.Value ) : null;
+                    var person = RequestContext.CurrentPerson;
+
+                    if ( groupType == null
+                        || !( groupType.IsAuthorized( Authorization.EDIT, person ) || groupType.IsAuthorized( Authorization.MANAGE_MEMBERS, person ) ) )
+                    {
+                        errorMessage = "One or more selected group types are not available to use all groups of the type.";
+                        return false;
+                    }
+                }
+            }
+
+            if ( !isGroupPlacementEnabled || !box.IsValidProperty( nameof( box.Bag.PlacementGroups ) ) )
+            {
+                return true;
+            }
+
+            // Specific groups are only allowed for the group types that do not use all groups of the type.
+            List<int> allowedGroupTypeIds;
+
+            if ( box.IsValidProperty( nameof( box.Bag.PlacementGroupConfigs ) ) )
+            {
+                allowedGroupTypeIds = ( box.Bag.PlacementGroupConfigs ?? new List<PlacementGroupConfigBag>() )
+                    .Where( c => c != null && !c.UseAllGroupsOfType )
+                    .Select( c => c.GroupType?.GetEntityId<GroupType>( RockContext ) )
+                    .Where( id => id.HasValue )
+                    .Select( id => id.Value )
+                    .ToList();
+            }
+            else
+            {
+                allowedGroupTypeIds = new ConnectionOpportunityGroupConfigService( RockContext ).Queryable()
+                    .Where( c => c.ConnectionOpportunityId == entity.Id && !c.UseAllGroupsOfType )
+                    .Select( c => c.GroupTypeId )
+                    .ToList();
+            }
+
+            var currentPlacementGroups = new ConnectionOpportunityGroupService( RockContext ).Queryable()
+                .Where( g => g.ConnectionOpportunityId == entity.Id )
+                .ToList()
+                .ToDictionary( g => g.Guid );
+
+            var groupService = new GroupService( RockContext );
+
+            foreach ( var bag in ( box.Bag.PlacementGroups ?? new List<PlacementGroupBag>() ).Where( b => b != null ) )
+            {
+                var groupGuid = bag.Group?.Value.AsGuidOrNull();
+
+                if ( !groupGuid.HasValue )
+                {
+                    continue;
+                }
+
+                currentPlacementGroups.TryGetValue( bag.Guid, out var current );
+
+                if ( !IsPostedReferenceAllowed<Rock.Model.Group>( bag.Group, current?.GroupId, Authorization.EDIT, Authorization.MANAGE_MEMBERS ) )
+                {
+                    errorMessage = "One or more selected groups are not available.";
+                    return false;
+                }
+
+                // Only new or changed groups are checked so an opportunity that already lists a
+                // group keeps saving. The group's own type is used, never the type in the posted bag.
+                var group = groupService.Get( groupGuid.Value );
+
+                if ( group.Id != current?.GroupId && !allowedGroupTypeIds.Contains( group.GroupTypeId ) )
+                {
+                    errorMessage = "One or more of the selected groups is not one of the configured group types that allow specifying a group.";
+                    return false;
+                }
+            }
+
+            return true;
         }
 
         /// <summary>
@@ -457,12 +686,29 @@ namespace Rock.Blocks.Engagement
                 return null;
             }
 
-            var isViewable = BlockCache.IsAuthorized( Authorization.VIEW, RequestContext.CurrentPerson );
+            /*
+                11/23/2026 - MSE
+
+                Block VIEW only lets the person open the page. An existing opportunity
+                also needs block EDIT or VIEW on the opportunity itself, the rule the
+                WebForms block used before showing details. This is kept separate from
+                IsEditable below so a later change to the edit rule does not hide the
+                view from block viewers.
+
+                Reason: Do not show a connection opportunity the person is denied.
+            */
+            var isViewable = BlockCache.IsAuthorized( Authorization.VIEW, RequestContext.CurrentPerson )
+                && ( entity.Id == 0
+                    || BlockCache.IsAuthorized( Authorization.EDIT, RequestContext.CurrentPerson )
+                    || entity.IsAuthorized( Authorization.VIEW, RequestContext.CurrentPerson ) );
 
             // Match the WebForms behavior: editing is allowed by block-level Edit rights or View
             // rights on the connection opportunity itself.
-            box.IsEditable = BlockCache.IsAuthorized( Authorization.EDIT, RequestContext.CurrentPerson )
-                || entity.IsAuthorized( Authorization.VIEW, RequestContext.CurrentPerson );
+            // A new opportunity also needs VIEW on the page parameter connection
+            // type, the same rule the Edit and Save actions use.
+            box.IsEditable = ( BlockCache.IsAuthorized( Authorization.EDIT, RequestContext.CurrentPerson )
+                    || entity.IsAuthorized( Authorization.VIEW, RequestContext.CurrentPerson ) )
+                && ( entity.Id != 0 || IsConnectionTypeViewable() );
 
             if ( entity.Id != 0 )
             {
@@ -770,8 +1016,16 @@ namespace Rock.Blocks.Engagement
             box.IfValidProperty( nameof( box.Bag.Name ),
                 () => entity.Name = box.Bag.Name );
 
-            box.IfValidProperty( nameof( box.Bag.Photo ),
-                () => entity.PhotoId = box.Bag.Photo.GetEntityId<BinaryFile>( RockContext ) );
+            box.IfValidProperty( nameof( box.Bag.Photo ), () =>
+            {
+                var photoId = box.Bag.Photo.GetEntityId<BinaryFile>( RockContext );
+
+                // Only accept the current photo or a new upload by the current person, otherwise keep the current photo.
+                if ( new BinaryFileService( RockContext ).IsUploadedBinaryFileAllowedForPerson( photoId, entity.PhotoId, RequestContext.CurrentPerson ) )
+                {
+                    entity.PhotoId = photoId;
+                }
+            } );
 
             box.IfValidProperty( nameof( box.Bag.PublicName ),
                 () => entity.PublicName = box.Bag.PublicName );
@@ -832,11 +1086,22 @@ namespace Rock.Blocks.Engagement
                 pageParameters.Add( PageParameterKey.ConnectionTypeId, connectionTypeKey );
             }
 
-            var name = new ConnectionOpportunityService( RockContext )
-                .GetSelect( connectionOpportunityKey, co => co.Name );
+            var opportunity = connectionOpportunityKey.IsNotNullOrWhiteSpace()
+                ? new ConnectionOpportunityService( RockContext ).Get( connectionOpportunityKey, !PageCache.Layout.Site.DisablePredictableIds )
+                : null;
+            string name = null;
 
-            if ( name.IsNotNullOrWhiteSpace() )
+            if ( opportunity != null )
             {
+                // Only show the name of an opportunity the person can view, the
+                // same rule the detail view uses. RequestContext is not set when
+                // breadcrumbs are built, so fall back to the current request.
+                var currentPerson = RequestContext?.CurrentPerson ?? Rock.Net.RockRequestContextAccessor.Current?.CurrentPerson;
+                var canView = BlockCache.IsAuthorized( Authorization.EDIT, currentPerson )
+                    || opportunity.IsAuthorized( Authorization.VIEW, currentPerson );
+
+                name = canView ? opportunity.Name : ConnectionOpportunity.FriendlyTypeName;
+
                 pageParameters.Add( PageParameterKey.ConnectionOpportunityId, connectionOpportunityKey );
             }
 
@@ -847,6 +1112,33 @@ namespace Rock.Blocks.Engagement
             {
                 BreadCrumbs = new List<IBreadCrumb> { breadCrumb }
             };
+        }
+
+        /// <summary>
+        /// Determines whether the current person may edit the connection opportunity
+        /// from the page parameter. This is the same rule used for <c>IsEditable</c>
+        /// when the block is initialized and by <see cref="TryGetEntityForEditAction"/>.
+        /// Used by the lookup actions the editor calls; Save keeps its own check.
+        /// </summary>
+        /// <returns><c>true</c> if the person has block EDIT or VIEW on the opportunity; otherwise <c>false</c>.</returns>
+        private bool IsEditAllowed()
+        {
+            var entity = GetInitialEntity();
+
+            /*
+                11/23/2026 - MSE
+
+                A new opportunity has no ConnectionType loaded, so the opportunity
+                VIEW check falls back to the default and passes for any block viewer.
+                Require VIEW on the page parameter connection type for a new
+                opportunity, the same rule IsEditable and TryGetEntityForEditAction use.
+
+                Reason: Do not let the editor lookups run for a connection type the person cannot view.
+            */
+            return entity != null
+                && ( BlockCache.IsAuthorized( Authorization.EDIT, RequestContext.CurrentPerson )
+                    || entity.IsAuthorized( Authorization.VIEW, RequestContext.CurrentPerson ) )
+                && ( entity.Id != 0 || IsConnectionTypeViewable() );
         }
 
         /// <inheritdoc/>
@@ -879,6 +1171,25 @@ namespace Rock.Blocks.Engagement
             }
             else
             {
+                /*
+                    11/23/2026 - MSE
+
+                    A new opportunity takes its connection type from the page parameter,
+                    which the client supplies. The new entity has no ConnectionType
+                    loaded, so the opportunity VIEW check below falls back to the
+                    default and passes. Require VIEW on that type here so Edit and Save
+                    with an empty key cannot read the type's details or create an
+                    opportunity in a type the person is denied.
+
+                    Reason: Do not expose or write to a connection type the person cannot view.
+                */
+                if ( !IsConnectionTypeViewable() )
+                {
+                    entity = null;
+                    error = ActionBadRequest( $"Not authorized to edit {ConnectionOpportunity.FriendlyTypeName}." );
+                    return false;
+                }
+
                 // Create a new entity.
                 entity = new ConnectionOpportunity();
                 entityService.Add( entity );
@@ -996,6 +1307,56 @@ namespace Rock.Blocks.Engagement
                 return actionError;
             }
 
+            /*
+                11/10/2026 - MSE
+
+                The workflow types and data views come from the browser as Guids and the
+                Save below turns them straight into database ids. The pickers only offer
+                items the person can view, so repeat that filter here. A value the row
+                already stores is accepted so an unchanged opportunity keeps saving. This
+                runs before anything is written.
+
+                Reason: Prevent saving workflow types and data views the person was not offered.
+            */
+            if ( !TryValidatePostedWorkflowReferences( box, entity, out var workflowReferenceError ) )
+            {
+                return ActionBadRequest( workflowReferenceError );
+            }
+
+            /*
+                11/10/2026 - MSE
+
+                The placement groups and connector groups come from the browser as Guids
+                and the Save below turns them straight into database ids. The group
+                picker only offers groups the person can view, and the browser only
+                accepts a placement group of a configured group type that does not use
+                all groups of the type, so repeat both checks here. A group the row
+                already stores is accepted so an unchanged opportunity keeps saving. The
+                group's own type is used, not the type in the posted bag. This runs
+                before anything is written.
+
+                Reason: Prevent saving groups the person was not offered as placement or connector groups.
+            */
+
+            /*
+                12/08/2026 - MSE
+
+                People are placed into the placement groups as members, so a new or
+                changed placement group needs Edit or Manage Members on that group, not
+                just View. A new or changed placement group config that uses all groups
+                of its type does the same for every group of the type, so it needs Edit
+                or Manage Members on the group type (each group's parent authority).
+                Connector groups stay at View. Rows the opportunity already stores, with
+                the same group, or the same group type and still using all groups, pass
+                so an opportunity keeps saving.
+
+                Reason: Prevent placing people into groups the person may not manage.
+            */
+            if ( !TryValidatePostedGroups( box, entity, out var groupReferenceError ) )
+            {
+                return ActionBadRequest( groupReferenceError );
+            }
+
             int? originalPhotoId = entity.PhotoId;
 
             // Update the entity instance from the information in the bag.
@@ -1018,15 +1379,24 @@ namespace Rock.Blocks.Engagement
                 The connection request attributes may only reference attributes that
                 are new or already belong to this opportunity. The attribute Guids come
                 from the browser, and Helper.SaveAttributeEdits() would otherwise load
-                any attribute by Guid and move it under this opportunity. This must run
-                before the transaction because the request attributes are saved after
-                it commits.
+                any attribute by Guid and move it under this opportunity.
 
                 Reason: Prevent taking over unrelated attributes through a tampered Save.
             */
             if ( !PublicAttributeHelper.AreAttributeEditsAllowed( box.Bag.ConnectionRequestAttributes, new ConnectionRequest().TypeId, "ConnectionOpportunityId", isNew ? null : entity.Id.ToString(), RockContext ) )
             {
                 return ActionBadRequest( "Invalid attribute." );
+            }
+
+            // A new photo is uploaded as a temporary file, so keep it now that it is in use.
+            if ( entity.PhotoId.HasValue && entity.PhotoId != originalPhotoId )
+            {
+                var newPhoto = new BinaryFileService( RockContext ).Get( entity.PhotoId.Value );
+
+                if ( newPhoto != null )
+                {
+                    newPhoto.IsTemporary = false;
+                }
             }
 
             RockContext.WrapTransaction( () =>
@@ -1255,16 +1625,16 @@ namespace Rock.Blocks.Engagement
 
                 RockContext.SaveChanges();
                 entity.SaveAttributeValues( RockContext );
+
+                // Save Connection Request Attributes
+                var connectionRequestAttributes = box.Bag.ConnectionRequestAttributes;
+                if ( connectionRequestAttributes != null )
+                {
+                    SaveConnectionRequestAttributes( new ConnectionRequest().TypeId, "ConnectionOpportunityId", entity.Id.ToString(), connectionRequestAttributes );
+                }
             } );
 
             ConnectionWorkflowService.RemoveCachedTriggers();
-
-            // Save Connection Request Attributes
-            var connectionRequestAttributes = box.Bag.ConnectionRequestAttributes;
-            if ( connectionRequestAttributes != null )
-            {
-                SaveConnectionRequestAttributes( new ConnectionRequest().TypeId, "ConnectionOpportunityId", entity.Id.ToString(), connectionRequestAttributes );
-            }
 
             if ( isNew )
             {
@@ -1409,9 +1779,15 @@ namespace Rock.Blocks.Engagement
         [BlockAction]
         public BlockActionResult GetSupplementalDataForNewPlacementGroup( Guid groupGuid )
         {
+            if ( !IsEditAllowed() )
+            {
+                return ActionForbidden( "Not authorized to edit connection opportunities." );
+            }
+
             var group = new GroupService( RockContext ).Get( groupGuid );
 
-            if ( group == null )
+            // Same rule the group picker used to offer the group.
+            if ( group == null || !group.IsAuthorized( Authorization.VIEW, RequestContext.CurrentPerson ) )
             {
                 return ActionNotFound( "Group not found." );
             }
@@ -1434,8 +1810,24 @@ namespace Rock.Blocks.Engagement
 		/// <returns>A result containing a list of qualifier options as <see cref="ListItemBag"/> values.</returns>
         public BlockActionResult GetConnectionWorkflowQualifierOptions( ConnectionWorkflowTriggerType triggerType )
         {
-            var connectionTypeId = GetConnectionType()?.Id;
+            if ( !IsEditAllowed() )
+            {
+                return ActionForbidden( "Not authorized to edit connection opportunities." );
+            }
+
+            var connectionType = GetConnectionType();
+            var connectionTypeId = connectionType?.Id;
             var qualifierOptions = new List<ListItemBag>();
+
+            // The connection type comes from the page parameter, so do not return
+            // its status or activity names unless the person can view it.
+            if ( connectionType != null && !connectionType.IsAuthorized( Authorization.VIEW, RequestContext.CurrentPerson ) )
+            {
+                return ActionOk( new ConnectionWorkflowQualifierOptionsResponseBag
+                {
+                    QualifierOptions = qualifierOptions
+                } );
+            }
 
             switch ( triggerType )
             {
@@ -1490,7 +1882,12 @@ namespace Rock.Blocks.Engagement
 		/// <returns>A list of distinct person options eligible to be default connectors.</returns>
         public BlockActionResult GetDefaultConnectorOptions( DefaultConnectorOptionsRequestBag bag )
         {
-            if ( bag.GroupGuids == null || !bag.GroupGuids.Any() )
+            if ( !IsEditAllowed() )
+            {
+                return ActionForbidden( "Not authorized to edit connection opportunities." );
+            }
+
+            if ( bag?.GroupGuids == null || !bag.GroupGuids.Any() )
             {
                 return ActionOk( new List<ListItemBag>() );
             }
@@ -1505,9 +1902,21 @@ namespace Rock.Blocks.Engagement
                 return ActionOk( new List<ListItemBag>() );
             }
 
+            /*
+                11/23/2026 - MSE
+
+                The group Guids are posted by the client. Only list members of groups
+                the person can view, the same rule the group picker uses to offer them.
+                The edit check above is not enough on its own because VIEW on the
+                opportunity is allowed by default.
+
+                Reason: Do not list members of a group the person cannot view.
+            */
             var groupService = new GroupService( RockContext );
             var groupIds = groupService.Queryable()
                 .Where( g => validGroupGuids.Contains( g.Guid ) && g.IsActive )
+                .ToList()
+                .Where( g => g.IsAuthorized( Authorization.VIEW, RequestContext.CurrentPerson ) )
                 .Select( g => g.Id )
                 .ToList();
 
@@ -1515,8 +1924,6 @@ namespace Rock.Blocks.Engagement
             {
                 return ActionOk( new List<ListItemBag>() );
             }
-
-            var connectionOpportunityId = PageParameter( PageParameterKey.ConnectionOpportunityId ).AsInteger();
 
             var defaultConnectorOptions = new GroupMemberService( RockContext ).Queryable()
                 .Include( gm => gm.Person )

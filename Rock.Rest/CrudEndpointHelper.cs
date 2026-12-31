@@ -114,11 +114,25 @@ namespace Rock.Rest
                     return BadRequest( $"Related records in '{relatedPropertyName}' cannot be saved with this item. Save them separately." );
                 }
 
-                if ( !entity.IsValid )
-                {
-                    var errorMessage = entity.ValidationResults.Select( r => r.ErrorMessage ).JoinStrings( ", " );
+                /*
+                    11/16/2026 - MSE
 
-                    return BadRequest( errorMessage );
+                    Rock sets the created and modified person and date from the signed-in person when
+                    a record is saved, but keeps the values the client posted. A restricted caller
+                    could store another person as the author or last modifier of the new record, or
+                    back date it. Only callers that have security ignored (EXECUTE_UNRESTRICTED_WRITE)
+                    may write audit values, as in Update and Patch. Clearing them before the check also
+                    stops the posted author from counting as the record's author during authorization.
+
+                    Reason: Restricted callers must not write audit columns.
+                */
+                if ( !IsSecurityIgnored && entity is IModel postedAuditModel )
+                {
+                    postedAuditModel.CreatedByPersonAliasId = null;
+                    postedAuditModel.ModifiedByPersonAliasId = null;
+                    postedAuditModel.CreatedDateTime = null;
+                    postedAuditModel.ModifiedDateTime = null;
+                    postedAuditModel.ModifiedAuditValuesAlreadyUpdated = false;
                 }
 
                 using ( var rockContext = new RockContext() )
@@ -199,6 +213,41 @@ namespace Rock.Rest
                         return isSystemResult;
                     }
 
+                    /*
+                        12/04/2026 - MSE
+
+                        Validation can read related records (such as the person, group and group type of
+                        a group member) and its messages can include their names. It runs only after the
+                        caller is authorized to edit the record, as in Update and Patch, so a caller who
+                        may not edit it cannot learn those names from a rejected create.
+
+                        Reason: Authorize before validating a new record.
+                    */
+                    if ( !entity.IsValid )
+                    {
+                        var errorMessage = entity.ValidationResults.Select( r => r.ErrorMessage ).JoinStrings( ", " );
+
+                        return BadRequest( errorMessage );
+                    }
+
+                    /*
+                        12/09/26 - JMH
+
+                        A new record starts unapproved unless the caller may approve it. This check
+                        runs after authorization so a caller who may not edit the record gets 401
+                        rather than the approval check's answer.
+
+                        Reason: Authorize before checking approval values on a new record.
+                    */
+                    if ( !IsSecurityIgnored )
+                    {
+                        var approvalError = ApprovalFieldGuard.ApplyToNew( entity, _controller.RockRequestContext.CurrentPerson );
+                        if ( approvalError != null )
+                        {
+                            return BadRequest( approvalError );
+                        }
+                    }
+
                     // Run the service's own add rules (such as the StepService
                     // AllowMultiple and prerequisite checks) now that the values
                     // are set and the caller is authorized. The entity is already
@@ -219,6 +268,21 @@ namespace Rock.Rest
                         Reason: Clients must not choose where a stored file lives.
                     */
                     NotClientWritableAttribute.ClearValues( rockContext, entity, typeof( TEntity ) );
+
+                    /*
+                        11/18/2026 - MSE
+
+                        Some file columns (such as the Site logo) may only name a file the caller
+                        uploaded. Otherwise a new record could take over a file that belongs to
+                        another record, and the cleanup job could later delete it. This applies to
+                        every caller, since it is about who owns the file.
+
+                        Reason: Clients may only attach files they uploaded.
+                    */
+                    if ( !UploadedBinaryFileOnlyAttribute.AreValuesAllowed( rockContext, entity, typeof( TEntity ), _controller.RockRequestContext.CurrentPerson ) )
+                    {
+                        return BadRequest( "Invalid file." );
+                    }
 
                     rockContext.SaveChanges();
                 }
@@ -362,6 +426,13 @@ namespace Rock.Rest
                     */
                     NotClientWritableAttribute.RestoreOriginalValues( rockContext, targetEntity, typeof( TEntity ) );
 
+                    // Keep the stored approval values unless the caller may approve the record. We restore
+                    // instead of rejecting so clients that echo the whole record keep working.
+                    if ( !IsSecurityIgnored )
+                    {
+                        ApprovalFieldGuard.ApplyToUpdate( rockContext, targetEntity, _controller.RockRequestContext.CurrentPerson, true );
+                    }
+
                     // The check above authorized the record as it is stored. Authorize it again with the
                     // posted values applied, since they may change who is allowed to edit it.
                     if ( !CheckAuthorizedAfterUpdate( targetEntity, out authorizationResult ) )
@@ -374,6 +445,13 @@ namespace Rock.Rest
                         var errorMessage = targetEntity.ValidationResults.Select( r => r.ErrorMessage ).JoinStrings( ", " );
 
                         return BadRequest( errorMessage );
+                    }
+
+                    // Some file columns may only keep their stored file or name a file the
+                    // caller uploaded. See Create.
+                    if ( !UploadedBinaryFileOnlyAttribute.AreValuesAllowed( rockContext, targetEntity, typeof( TEntity ), _controller.RockRequestContext.CurrentPerson ) )
+                    {
+                        return BadRequest( "Invalid file." );
                     }
 
                     rockContext.SaveChanges();
@@ -565,6 +643,15 @@ namespace Rock.Rest
                         }
                     }
 
+                    if ( !IsSecurityIgnored )
+                    {
+                        var changedApprovalProperty = ApprovalFieldGuard.ApplyToUpdate( rockContext, entity, _controller.RockRequestContext.CurrentPerson, false );
+                        if ( changedApprovalProperty != null )
+                        {
+                            return BadRequest( $"Modifying property '{changedApprovalProperty}' is not permitted." );
+                        }
+                    }
+
                     // The check above authorized the record as it is stored. Authorize it again with the
                     // patched values applied, since they may change who is allowed to edit it.
                     if ( !CheckAuthorizedAfterUpdate( entity, out authorizationResult ) )
@@ -578,6 +665,13 @@ namespace Rock.Rest
                         var errorMessage = entity.ValidationResults.Select( r => r.ErrorMessage ).JoinStrings( ", " );
 
                         return BadRequest( errorMessage );
+                    }
+
+                    // Some file columns may only keep their stored file or name a file the
+                    // caller uploaded. See Create.
+                    if ( !UploadedBinaryFileOnlyAttribute.AreValuesAllowed( rockContext, entity, typeof( TEntity ), _controller.RockRequestContext.CurrentPerson ) )
+                    {
+                        return BadRequest( "Invalid file." );
                     }
 
                     rockContext.SaveChanges();
@@ -713,6 +807,8 @@ namespace Rock.Rest
 
                     attributedEntity.LoadAttributes( rockContext );
 
+                    var isAnyValueChanged = false;
+
                     // Loop over every key in the values dictionary and look
                     // for  matching attribute.
                     foreach ( var attrKey in values.Keys )
@@ -746,10 +842,22 @@ namespace Rock.Rest
                             }
                         }
 
-                        attributedEntity.SetAttributeValue( attrKey, values[attrKey] ?? string.Empty );
+                        var newValue = values[attrKey] ?? string.Empty;
+
+                        isAnyValueChanged = isAnyValueChanged || ( attributedEntity.GetAttributeValue( attrKey ) ?? string.Empty ) != newValue;
+
+                        attributedEntity.SetAttributeValue( attrKey, newValue );
                     }
 
                     attributedEntity.SaveAttributeValues( rockContext );
+
+                    // A changed value sends the record back for approval unless the caller may approve it.
+                    if ( isAnyValueChanged
+                        && !IsSecurityIgnored
+                        && ApprovalFieldGuard.ApplyToAttributeEdit( entity, _controller.RockRequestContext.CurrentPerson, rockContext ) )
+                    {
+                        rockContext.SaveChanges();
+                    }
 
                     return NoContent();
                 }
